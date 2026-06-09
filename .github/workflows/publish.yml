@@ -12,8 +12,8 @@ jobs:
       id-token: write # PyPI trusted publishing (OIDC) — no API token needed
       contents: read
     steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v5
+      - uses: actions/checkout@v6
+      - uses: astral-sh/setup-uv@v8
       - name: Build wheel and sdist
         run: uv build
       - name: Publish
