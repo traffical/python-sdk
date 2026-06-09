@@ -25,7 +25,7 @@ jobs:
           tar -xzf "traffical-sdk-spec-${SDK_SPEC_VERSION}.tgz" -C .sdk-spec --strip-components=1
           echo "TRAFFICAL_SDK_SPEC_PATH=${GITHUB_WORKSPACE}/.sdk-spec" >> "$GITHUB_ENV"
 
-      - uses: astral-sh/setup-uv@v8
+      - uses: astral-sh/setup-uv@v8.2.0
         with:
           python-version: ${{ matrix.python-version }}
 
@@ -48,7 +48,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
-      - uses: astral-sh/setup-uv@v8
+      - uses: astral-sh/setup-uv@v8.2.0
       - name: Build wheel and sdist
         run: uv build
       - name: Check wheel contents
