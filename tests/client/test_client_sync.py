@@ -343,5 +343,9 @@ def test_invalid_options_raise() -> None:
         TrafficalOptions(api_key="k", project_id="p", env="e")
     with pytest.raises(ValueError):
         TrafficalOptions(
-            api_key="k", project_id="p", env="e", org_id="o", evaluation_mode="edge"  # type: ignore[arg-type]
+            api_key="k",
+            project_id="p",
+            env="e",
+            org_id="o",
+            evaluation_mode="edge",  # type: ignore[arg-type]
         )
