@@ -1,0 +1,61 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  SDK_SPEC_VERSION: "0.5.0"
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.10", "3.11", "3.12", "3.13", "3.14"]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Fetch sdk-spec test vectors
+        run: |
+          npm pack "@traffical/sdk-spec@${SDK_SPEC_VERSION}"
+          mkdir -p .sdk-spec
+          tar -xzf "traffical-sdk-spec-${SDK_SPEC_VERSION}.tgz" -C .sdk-spec --strip-components=1
+          echo "TRAFFICAL_SDK_SPEC_PATH=${GITHUB_WORKSPACE}/.sdk-spec" >> "$GITHUB_ENV"
+
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install dependencies
+        run: uv sync --locked
+
+      - name: Tests (unit + sdk-spec conformance)
+        run: uv run pytest
+
+      - name: Type check (mypy --strict)
+        run: uv run mypy src/ tests/
+
+      - name: Lint
+        run: uv run ruff check .
+
+      - name: Format check
+        run: uv run ruff format --check .
+
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      - name: Build wheel and sdist
+        run: uv build
+      - name: Check wheel contents
+        run: |
+          uv run --no-project --with check-wheel-contents check-wheel-contents dist/*.whl
+          unzip -l dist/*.whl | grep -q "traffical/py.typed"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist
+          path: dist/

@@ -1,0 +1,350 @@
+"""Resolution engine (mirrors js resolution/engine.ts).
+
+Pure parameter resolution over a layered config bundle. Resolution priority
+(highest wins): policy allocation overrides > bundle parameter defaults >
+caller defaults. Every layer is processed (bucket/policy/allocation matched)
+even without requested parameters; such layers are marked attribution_only.
+Layers whose unit key value cannot be resolved emit bucket=-1 and match no
+policy. Policy matching order within a layer: running state -> eligible
+bucket range -> conditions -> contextual model | per-entity (bundle/edge
+mode) | standard bucket allocation; first match wins.
+
+Purity: no I/O, no clocks. ``decide`` therefore takes decision_id and
+timestamp as required keyword arguments (callers use ids.new_decision_id()
+and their own clock; the JS reference generates both internally).
+"""
+
+from __future__ import annotations
+
+import math
+from collections.abc import Mapping
+from dataclasses import dataclass
+from typing import Any
+
+from traffical.engine.conditions import evaluate_conditions
+from traffical.engine.contextual import resolve_contextual_policy
+from traffical.engine.hashing import compute_bucket, is_in_bucket_range
+from traffical.engine.strings import js_string
+from traffical.engine.types import (
+    Allocation,
+    ConfigBundle,
+    Context,
+    Decision,
+    DecisionMetadata,
+    LayerMetadata,
+    ParameterDef,
+    ParameterValue,
+    Policy,
+)
+from traffical.engine.weighted import weighted_selection
+
+
+@dataclass(frozen=True)
+class EdgeResult:
+    """Pre-fetched edge resolution for one per-entity policy (server-evaluated mode)."""
+
+    allocation_index: int
+    entity_id: str
+
+
+def _js_string(value: Any) -> str:
+    """Mirrors JS String() for the scalar context values used as unit/entity keys."""
+    return js_string(value)
+
+
+def get_unit_key_value(bundle: ConfigBundle, context: Context) -> str | None:
+    """str(context[bundle.hashing.unit_key]) or None when missing/None."""
+    value = context.get(bundle.hashing.unit_key)
+    if value is None:
+        return None
+    return _js_string(value)
+
+
+def _build_entity_id(entity_keys: tuple[str, ...], context: Context) -> str | None:
+    parts: list[str] = []
+    for key in entity_keys:
+        value = context.get(key)
+        if value is None:
+            return None
+        parts.append(_js_string(value))
+    return "_".join(parts)
+
+
+def _uniform_weights(count: int) -> list[float]:
+    if count <= 0:
+        return []
+    return [1 / count] * count
+
+
+def _get_entity_weights(
+    bundle: ConfigBundle, policy_id: str, entity_id: str, allocation_count: int
+) -> list[float]:
+    policy_state = bundle.entity_state.get(policy_id)
+    if policy_state is None:
+        return _uniform_weights(allocation_count)
+
+    entity_weights = policy_state.entities.get(entity_id)
+    if entity_weights is not None and len(entity_weights.weights) == allocation_count:
+        return list(entity_weights.weights)
+
+    global_weights = policy_state.global_weights
+    if global_weights is not None and len(global_weights.weights) == allocation_count:
+        return list(global_weights.weights)
+
+    return _uniform_weights(allocation_count)
+
+
+def _dynamic_allocation(policy_id: str, index: int) -> Allocation:
+    return Allocation(
+        id=f"{policy_id}_dynamic_{index}",
+        name=str(index),
+        bucket_range=(0, 0),
+        overrides={},
+    )
+
+
+def _resolve_per_entity_policy(
+    bundle: ConfigBundle, policy: Policy, context: Context, unit_key_value: str
+) -> tuple[Allocation, str] | None:
+    entity_config = policy.entity_config
+    if entity_config is None:
+        return None
+
+    entity_id = _build_entity_id(entity_config.entity_keys, context)
+    if not entity_id:
+        return None
+
+    if entity_config.dynamic_allocations is not None:
+        count = context.get(entity_config.dynamic_allocations.count_key)
+        if isinstance(count, bool) or not isinstance(count, int | float) or count <= 0:
+            return None
+        allocation_count = math.floor(count)
+        allocations = [_dynamic_allocation(policy.id, i) for i in range(allocation_count)]
+    else:
+        allocations = list(policy.allocations)
+        allocation_count = len(allocations)
+
+    if allocation_count == 0:
+        return None
+
+    weights = _get_entity_weights(bundle, policy.id, entity_id, allocation_count)
+    seed = f"{entity_id}:{unit_key_value}:{policy.id}"
+    selected_index = weighted_selection(weights, seed)
+    return allocations[selected_index], entity_id
+
+
+def _find_matching_allocation(
+    bucket: int, allocations: tuple[Allocation, ...]
+) -> Allocation | None:
+    for allocation in allocations:
+        if is_in_bucket_range(bucket, allocation.bucket_range):
+            return allocation
+    return None
+
+
+def _apply_overrides(
+    assignments: dict[str, ParameterValue], overrides: Mapping[str, ParameterValue]
+) -> None:
+    for key, value in overrides.items():
+        if key in assignments:
+            assignments[key] = value
+
+
+@dataclass(frozen=True)
+class _ResolutionResult:
+    assignments: dict[str, ParameterValue]
+    unit_key_value: str
+    layers: tuple[LayerMetadata, ...]
+    matched_policies: tuple[Policy, ...]
+
+
+def _resolve_internal(
+    bundle: ConfigBundle | None,
+    context: Context,
+    defaults: Mapping[str, ParameterValue],
+    edge_results: Mapping[str, EdgeResult] | None,
+) -> _ResolutionResult:
+    assignments: dict[str, ParameterValue] = dict(defaults)
+
+    if bundle is None:
+        return _ResolutionResult(assignments, "", (), ())
+
+    project_unit_key_value = get_unit_key_value(bundle, context) or ""
+
+    requested_keys = set(defaults.keys())
+    params = [p for p in bundle.parameters if p.key in requested_keys]
+
+    for param in params:
+        if param.key in assignments:
+            assignments[param.key] = param.default
+
+    params_by_layer: dict[str, list[ParameterDef]] = {}
+    for param in params:
+        params_by_layer.setdefault(param.layer_id, []).append(param)
+
+    layers: list[LayerMetadata] = []
+    matched_policies: list[Policy] = []
+
+    for layer in bundle.layers:
+        has_params = bool(params_by_layer.get(layer.id))
+
+        layer_unit_key = layer.unit_key
+        if layer_unit_key is not None:
+            raw = context.get(layer_unit_key)
+            layer_unit_value = "" if raw is None else _js_string(raw)
+        else:
+            layer_unit_value = project_unit_key_value
+
+        if not layer_unit_value:
+            layers.append(
+                LayerMetadata(
+                    layer_id=layer.id,
+                    bucket=-1,
+                    unit_key=layer_unit_key,
+                    unit_key_value="" if layer_unit_key is not None else None,
+                    attribution_only=not has_params,
+                )
+            )
+            continue
+
+        bucket = compute_bucket(layer_unit_value, layer.id, bundle.hashing.bucket_count)
+
+        matched_policy: Policy | None = None
+        matched_allocation: Allocation | None = None
+
+        for policy in layer.policies:
+            if policy.state != "running":
+                continue
+
+            if policy.eligible_bucket_range is not None and not (
+                policy.eligible_bucket_range.start <= bucket <= policy.eligible_bucket_range.end
+            ):
+                continue
+
+            if not evaluate_conditions(policy.conditions, context):
+                continue
+
+            if policy.contextual_model is not None:
+                ctx_allocation = resolve_contextual_policy(policy, context, layer_unit_value)
+                if ctx_allocation is not None:
+                    matched_policy = policy
+                    matched_allocation = ctx_allocation
+                    matched_policies.append(policy)
+                    if has_params:
+                        _apply_overrides(assignments, ctx_allocation.overrides)
+                    break
+
+            entity_config = policy.entity_config
+            if entity_config is not None and entity_config.resolution_mode == "bundle":
+                result = _resolve_per_entity_policy(bundle, policy, context, layer_unit_value)
+                if result is not None:
+                    allocation, _entity_id = result
+                    matched_policy = policy
+                    matched_allocation = allocation
+                    matched_policies.append(policy)
+                    if has_params and entity_config.dynamic_allocations is None:
+                        _apply_overrides(assignments, allocation.overrides)
+                    break
+            elif entity_config is not None and entity_config.resolution_mode == "edge":
+                edge_result = edge_results.get(policy.id) if edge_results is not None else None
+                if edge_result is not None:
+                    matched_policy = policy
+                    matched_policies.append(policy)
+                    if entity_config.dynamic_allocations is not None:
+                        matched_allocation = _dynamic_allocation(
+                            policy.id, edge_result.allocation_index
+                        )
+                    elif 0 <= edge_result.allocation_index < len(policy.allocations):
+                        matched_allocation = policy.allocations[edge_result.allocation_index]
+                        if has_params:
+                            _apply_overrides(assignments, matched_allocation.overrides)
+                    break
+                continue
+            else:
+                allocation_match = _find_matching_allocation(bucket, policy.allocations)
+                if allocation_match is not None:
+                    matched_policy = policy
+                    matched_allocation = allocation_match
+                    matched_policies.append(policy)
+                    if has_params:
+                        _apply_overrides(assignments, allocation_match.overrides)
+                    break
+
+        layers.append(
+            LayerMetadata(
+                layer_id=layer.id,
+                bucket=bucket,
+                policy_id=matched_policy.id if matched_policy is not None else None,
+                policy_key=matched_policy.key if matched_policy is not None else None,
+                allocation_id=matched_allocation.id if matched_allocation is not None else None,
+                allocation_name=matched_allocation.name if matched_allocation is not None else None,
+                allocation_key=matched_allocation.key if matched_allocation is not None else None,
+                unit_key=layer_unit_key,
+                unit_key_value=layer_unit_value if layer_unit_key is not None else None,
+                attribution_only=not has_params,
+            )
+        )
+
+    return _ResolutionResult(
+        assignments=assignments,
+        unit_key_value=project_unit_key_value,
+        layers=tuple(layers),
+        matched_policies=tuple(matched_policies),
+    )
+
+
+def _filter_context(context: Context, policies: tuple[Policy, ...]) -> dict[str, Any] | None:
+    allowed_fields: dict[str, None] = {}
+    for policy in policies:
+        if policy.context_logging is not None:
+            for field in policy.context_logging.allowed_fields:
+                allowed_fields[field] = None
+
+    if not allowed_fields:
+        return None
+
+    filtered = {field: context[field] for field in allowed_fields if field in context}
+    return filtered if filtered else None
+
+
+def resolve_parameters(
+    bundle: ConfigBundle | None,
+    context: Context,
+    defaults: Mapping[str, ParameterValue],
+    *,
+    edge_results: Mapping[str, EdgeResult] | None = None,
+) -> dict[str, ParameterValue]:
+    """Resolved assignments for exactly the keys in ``defaults`` (always safe fallback).
+
+    A None bundle returns dict(defaults) unchanged. ``edge_results`` maps
+    policy id -> EdgeResult for edge-mode per-entity policies; without an
+    entry such policies are skipped gracefully.
+    """
+    return _resolve_internal(bundle, context, defaults, edge_results).assignments
+
+
+def decide(
+    bundle: ConfigBundle | None,
+    context: Context,
+    defaults: Mapping[str, ParameterValue],
+    *,
+    decision_id: str,
+    timestamp: str,
+    edge_results: Mapping[str, EdgeResult] | None = None,
+) -> Decision:
+    """Full decision with per-layer metadata and context filtered by matched
+    policies' context_logging allowlists (filtered_context is None when no
+    allowed fields match). ``decision_id`` is caller-generated (e.g.
+    ids.new_decision_id()); ``timestamp`` is an ISO 8601 string.
+    """
+    result = _resolve_internal(bundle, context, defaults, edge_results)
+    return Decision(
+        decision_id=decision_id,
+        assignments=result.assignments,
+        metadata=DecisionMetadata(
+            timestamp=timestamp,
+            unit_key_value=result.unit_key_value,
+            layers=result.layers,
+            filtered_context=_filter_context(context, result.matched_policies),
+        ),
+    )

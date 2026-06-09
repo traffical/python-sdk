@@ -1,0 +1,78 @@
+"""FastAPI integration: one client per process, created in the lifespan.
+
+Requires extra dependencies (not part of the SDK):
+
+    pip install fastapi uvicorn
+
+Run from the python-sdk package root:
+
+    uv run --with fastapi --with uvicorn uvicorn examples.fastapi_app:app
+
+Then: curl 'http://127.0.0.1:8000/checkout?user_id=user-abc'
+
+Notes:
+- The sync TrafficalClient is used here on purpose: get_params()/decide() are
+  sub-millisecond local lookups in bundle mode, so they are safe to call from
+  async handlers without blocking concerns.
+- Under gunicorn pre-fork workers the SDK re-arms its locks and restarts its
+  background threads in each child automatically (os.register_at_fork), so a
+  module-level client is fine too.
+- This demo runs offline against a local bundle file; in production drop
+  config_source/disable_cloud_events and use your real api_key.
+"""
+
+from __future__ import annotations
+
+import os
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from pathlib import Path
+
+from fastapi import FastAPI, Request
+
+from traffical import TrafficalClient, TrafficalOptions
+from traffical.config import FileConfigSource
+
+
+def bundle_path() -> Path:
+    spec = os.environ.get("TRAFFICAL_SDK_SPEC_PATH")
+    root = Path(spec) if spec else Path(__file__).resolve().parents[2] / "sdk-spec"
+    return root / "test-vectors" / "fixtures" / "bundle_basic.json"
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+    client = TrafficalClient(
+        TrafficalOptions(
+            api_key="sk_example",
+            project_id="proj_test",
+            env="production",
+            org_id="org_test",
+            config_source=FileConfigSource(bundle_path()),
+            disable_cloud_events=True,
+        )
+    )
+    client.wait_for_ready(timeout=5.0)
+    app.state.traffical = client
+    try:
+        yield
+    finally:
+        client.close()  # flushes pending events
+
+
+app = FastAPI(lifespan=lifespan)
+
+
+@app.get("/checkout")
+async def checkout(request: Request, user_id: str) -> dict[str, object]:
+    client: TrafficalClient = request.app.state.traffical
+    decision = client.decide(
+        context={"userId": user_id},
+        defaults={"ui.primaryColor": "#000000", "pricing.discount": 0},
+    )
+    client.track_exposure(decision)
+    return {
+        "user_id": user_id,
+        "decision_id": decision.decision_id,
+        "params": decision.assignments,
+    }
