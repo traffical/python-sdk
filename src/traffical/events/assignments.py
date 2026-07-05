@@ -30,7 +30,13 @@ logger = logging.getLogger("traffical.events")
 
 @dataclass(frozen=True)
 class AssignmentLogEntry:
-    """One per-layer assignment row for a customer-managed pipeline (JS parity)."""
+    """One per-layer assignment row for a customer-managed pipeline (JS parity).
+
+    ``bucket``/``probability``/``model_version``/``config_version`` carry the
+    propensity-logging fields of the layer resolution for off-policy training
+    (all None when not applicable). ``to_row()`` maps the entry onto the
+    warehouse-friendly snake_case row shape.
+    """
 
     unit_key: str
     policy_id: str
@@ -50,6 +56,42 @@ class AssignmentLogEntry:
     decision_id: str | None = None
     anonymous_id: str | None = None
     id: str | None = None
+    bucket: int | None = None
+    probability: float | None = None
+    model_version: str | None = None
+    config_version: str | None = None
+
+    def to_row(self) -> dict[str, Any]:
+        """Warehouse-friendly snake_case row (mirrors the PHP WarehouseNativeLogger).
+
+        ``probability`` is emitted as ``propensity`` and ``id`` as
+        ``assignment_id``; ``properties`` (filtered context) are spread into
+        the top level as CUPED covariates.
+        """
+        row: dict[str, Any] = {
+            "unit_key": self.unit_key,
+            "policy_id": self.policy_id,
+            "policy_key": self.policy_key,
+            "allocation_name": self.allocation_name,
+            "allocation_key": self.allocation_key,
+            "timestamp": self.timestamp,
+            "layer_id": self.layer_id,
+            "allocation_id": self.allocation_id,
+            "org_id": self.org_id,
+            "project_id": self.project_id,
+            "env": self.env,
+            "type": self.type,
+            "decision_id": self.decision_id,
+            "anonymous_id": self.anonymous_id,
+            "assignment_id": self.id,
+            "bucket": self.bucket,
+            "propensity": self.probability,
+            "model_version": self.model_version,
+            "config_version": self.config_version,
+        }
+        if self.properties is not None:
+            row.update(self.properties)
+        return row
 
 
 AssignmentLogger = Callable[[AssignmentLogEntry], None]
@@ -120,6 +162,10 @@ class AssignmentLogEmitter:
                 decision_id=decision.decision_id,
                 anonymous_id=None,
                 id=new_assignment_id(),
+                bucket=layer.bucket if layer.bucket >= 0 else None,
+                probability=layer.probability,
+                model_version=layer.model_version,
+                config_version=decision.metadata.config_version,
             )
             try:
                 callback(entry)

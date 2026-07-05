@@ -11,6 +11,7 @@ Float operation order matches the JS reference exactly for cross-SDK parity.
 
 import math
 from collections.abc import Sequence
+from dataclasses import dataclass
 from typing import Any
 
 from traffical.engine.strings import js_string
@@ -24,6 +25,14 @@ from traffical.engine.types import (
 from traffical.engine.weighted import weighted_selection
 
 _MIN_GAMMA = 1e-10
+
+
+@dataclass(frozen=True)
+class ContextualResolution:
+    """Chosen allocation plus its floored-softmax probability (the propensity)."""
+
+    allocation: Allocation
+    probability: float
 
 
 def _stringify(value: Any) -> str:
@@ -107,8 +116,12 @@ def compute_contextual_scores(
 
 def resolve_contextual_policy(
     policy: Policy, context: Context, unit_key_value: str
-) -> Allocation | None:
-    """Selects an allocation via the trained model; None when no model or no allocations."""
+) -> ContextualResolution | None:
+    """Selects an allocation via the trained model; None when no model or no allocations.
+
+    The returned probability is the chosen allocation's floored-softmax
+    probability — the propensity logged on exposure/decision events.
+    """
     model = policy.contextual_model
     if model is None:
         return None
@@ -122,4 +135,7 @@ def resolve_contextual_policy(
     seed = f"ctx:{unit_key_value}:{policy.id}"
     selected_index = weighted_selection(floored, seed)
 
-    return policy.allocations[selected_index]
+    return ContextualResolution(
+        allocation=policy.allocations[selected_index],
+        probability=floored[selected_index],
+    )

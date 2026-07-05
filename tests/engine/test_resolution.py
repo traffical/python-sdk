@@ -618,3 +618,250 @@ class TestPerLayerUnitKey:
         assert layer.unit_key == "merchantId"
         assert layer.unit_key_value == ""
         assert decision.assignments == {"pricing.discount": 0}
+
+
+def _adaptive_bucket_bundle(bucket_ranges: tuple[tuple[int, int], ...]) -> ConfigBundle:
+    data: dict[str, Any] = {
+        "version": "v",
+        "orgId": "o",
+        "projectId": "p",
+        "env": "production",
+        "hashing": {"unitKey": "userId", "bucketCount": 1000},
+        "parameters": [
+            {
+                "key": "ui.color",
+                "type": "string",
+                "default": "#000000",
+                "layerId": "layer_ui",
+                "namespace": "ui",
+            }
+        ],
+        "layers": [
+            {
+                "id": "layer_ui",
+                "policies": [
+                    {
+                        "id": "policy_adaptive",
+                        "state": "running",
+                        "kind": "adaptive",
+                        "allocations": [
+                            {
+                                "name": f"variant_{i}",
+                                "bucketRange": list(bucket_range),
+                                "overrides": {"ui.color": f"#{i}{i}{i}"},
+                            }
+                            for i, bucket_range in enumerate(bucket_ranges)
+                        ],
+                        "conditions": [],
+                    }
+                ],
+            }
+        ],
+    }
+    return ConfigBundle.from_dict(data)
+
+
+def _contextual_bundle(
+    model_version: str | None = None,
+    generated_at: str | None = None,
+    state_version: str | None = None,
+) -> ConfigBundle:
+    contextual_model: dict[str, Any] = {
+        "gamma": 1.0,
+        "actionProbabilityFloor": 0.1,
+        "defaultAllocationScore": 0.0,
+        "coefficients": {"variant_a": {"intercept": 3.0, "numeric": [], "categorical": []}},
+    }
+    if model_version is not None:
+        contextual_model["modelVersion"] = model_version
+    if generated_at is not None:
+        contextual_model["generatedAt"] = generated_at
+    data: dict[str, Any] = {
+        "version": "v",
+        "orgId": "o",
+        "projectId": "p",
+        "env": "production",
+        "hashing": {"unitKey": "userId", "bucketCount": 1000},
+        "parameters": [
+            {
+                "key": "ui.color",
+                "type": "string",
+                "default": "#000000",
+                "layerId": "layer_ui",
+                "namespace": "ui",
+            }
+        ],
+        "layers": [
+            {
+                "id": "layer_ui",
+                "policies": [
+                    {
+                        "id": "policy_ctx",
+                        "state": "running",
+                        "kind": "adaptive",
+                        **({"stateVersion": state_version} if state_version is not None else {}),
+                        "contextualModel": contextual_model,
+                        "allocations": [
+                            {
+                                "name": "variant_a",
+                                "bucketRange": [0, 499],
+                                "overrides": {"ui.color": "#AAA"},
+                            },
+                            {
+                                "name": "variant_b",
+                                "bucketRange": [500, 999],
+                                "overrides": {"ui.color": "#BBB"},
+                            },
+                        ],
+                        "conditions": [],
+                    }
+                ],
+            }
+        ],
+    }
+    return ConfigBundle.from_dict(data)
+
+
+class TestPropensity:
+    def test_static_policy_omits_probability(self) -> None:
+        decision = _decide(_bundle(), {"userId": "user-abc"}, DEFAULTS)
+        assert all(layer.probability is None for layer in decision.metadata.layers)
+        assert all(layer.model_version is None for layer in decision.metadata.layers)
+
+    def test_adaptive_bucket_policy_logs_bucket_range_share(self) -> None:
+        bundle = _adaptive_bucket_bundle(((0, 249), (250, 999)))
+        decision = _decide(bundle, {"userId": "user-abc"}, {"ui.color": "#FFFFFF"})
+        layer = decision.metadata.layers[0]
+        assert layer.policy_id == "policy_adaptive"
+        expected_share = {"variant_0": 250 / 1000, "variant_1": 750 / 1000}
+        assert layer.allocation_name is not None
+        assert layer.probability == pytest.approx(expected_share[layer.allocation_name])
+        assert layer.model_version is None
+
+    def test_adaptive_full_range_allocation_logs_probability_one(self) -> None:
+        bundle = _adaptive_bucket_bundle(((0, 999),))
+        decision = _decide(bundle, {"userId": "user-abc"}, {"ui.color": "#FFFFFF"})
+        assert decision.metadata.layers[0].probability == pytest.approx(1.0)
+
+    def test_contextual_policy_logs_floored_softmax_and_model_version(self) -> None:
+        from traffical.engine.contextual import (
+            apply_probability_floor,
+            softmax_probabilities,
+        )
+
+        bundle = _contextual_bundle(model_version="2026-07-01T00:00:00.000Z")
+        floored = apply_probability_floor(softmax_probabilities([3.0, 0.0], 1.0), 0.1)
+        expected = dict(zip(("variant_a", "variant_b"), floored, strict=True))
+        for user in ("user-1", "user-2", "user-3"):
+            decision = _decide(bundle, {"userId": user}, {"ui.color": "#FFFFFF"})
+            layer = decision.metadata.layers[0]
+            assert layer.policy_id == "policy_ctx"
+            assert layer.allocation_name is not None
+            assert layer.probability == pytest.approx(expected[layer.allocation_name], abs=1e-12)
+            assert layer.model_version == "2026-07-01T00:00:00.000Z"
+
+    def test_contextual_policy_without_model_version_omits_it(self) -> None:
+        decision = _decide(_contextual_bundle(), {"userId": "user-1"}, {"ui.color": "#FFFFFF"})
+        layer = decision.metadata.layers[0]
+        assert layer.probability is not None
+        assert layer.model_version is None
+
+    def test_contextual_generated_at_preferred_over_model_version_alias(self) -> None:
+        bundle = _contextual_bundle(
+            model_version="2026-06-01T00:00:00.000Z",
+            generated_at="2026-07-01T00:00:00.000Z",
+            state_version="2026-05-01T00:00:00.000Z",
+        )
+        decision = _decide(bundle, {"userId": "user-1"}, {"ui.color": "#FFFFFF"})
+        assert decision.metadata.layers[0].model_version == "2026-07-01T00:00:00.000Z"
+
+    def test_contextual_model_version_falls_back_to_policy_state_version(self) -> None:
+        bundle = _contextual_bundle(state_version="2026-05-01T00:00:00.000Z")
+        decision = _decide(bundle, {"userId": "user-1"}, {"ui.color": "#FFFFFF"})
+        layer = decision.metadata.layers[0]
+        assert layer.policy_id == "policy_ctx"
+        assert layer.model_version == "2026-05-01T00:00:00.000Z"
+
+    def test_per_entity_bundle_mode_logs_weight_actually_used(self) -> None:
+        entity_state = {
+            "policy_entity": {
+                "_global": {
+                    "entityId": "_global",
+                    "weights": [0.25, 0.75],
+                    "computedAt": "2024-01-01T00:00:00.000Z",
+                },
+                "entities": {},
+            }
+        }
+        bundle = _per_entity_bundle(entity_state)
+        context = {"userId": "user-abc", "productId": "prod-42"}
+        expected_index = weighted_selection([0.25, 0.75], "prod-42:user-abc:policy_entity")
+        decision = _decide(bundle, context, {"pricing.discount": -1})
+        layer = decision.metadata.layers[0]
+        assert layer.probability == pytest.approx([0.25, 0.75][expected_index])
+
+    def test_per_entity_dynamic_allocations_log_uniform_weight(self) -> None:
+        bundle = _per_entity_bundle(dynamic=True)
+        context = {"userId": "user-abc", "productId": "prod-42", "numVariants": 4}
+        decision = _decide(bundle, context, {"pricing.discount": -1})
+        assert decision.metadata.layers[0].probability == pytest.approx(0.25)
+
+    def test_per_entity_degenerate_zero_weight_is_omitted(self) -> None:
+        entity_state = {
+            "policy_entity": {
+                "_global": {
+                    "entityId": "_global",
+                    "weights": [0.0, 0.0],
+                    "computedAt": "2024-01-01T00:00:00.000Z",
+                },
+                "entities": {},
+            }
+        }
+        bundle = _per_entity_bundle(entity_state)
+        decision = _decide(
+            bundle, {"userId": "user-abc", "productId": "prod-42"}, {"pricing.discount": -1}
+        )
+        layer = decision.metadata.layers[0]
+        assert layer.policy_id == "policy_entity"
+        assert layer.probability is None
+
+    def test_per_entity_out_of_domain_weight_is_omitted_not_clamped(self) -> None:
+        entity_state = {
+            "policy_entity": {
+                "_global": {
+                    "entityId": "_global",
+                    "weights": [2.0, 0.0],
+                    "computedAt": "2024-01-01T00:00:00.000Z",
+                },
+                "entities": {},
+            }
+        }
+        bundle = _per_entity_bundle(entity_state)
+        decision = _decide(
+            bundle, {"userId": "user-abc", "productId": "prod-42"}, {"pricing.discount": -1}
+        )
+        layer = decision.metadata.layers[0]
+        assert layer.policy_id == "policy_entity"
+        assert layer.allocation_name == "variant_a"  # cumulative weight 2.0 always wins
+        assert layer.probability is None  # 2.0 is outside (0, 1]: omitted, never clamped
+
+    def test_edge_mode_omits_probability(self) -> None:
+        decision = _decide(
+            _edge_bundle(),
+            {"userId": "user-abc", "productId": "prod-42"},
+            {"pricing.discount": -1},
+            edge_results={"policy_entity": EdgeResult(allocation_index=1, entity_id="prod-42")},
+        )
+        layer = decision.metadata.layers[0]
+        assert layer.policy_id == "policy_entity"
+        assert layer.probability is None
+
+
+class TestConfigVersion:
+    def test_decision_carries_bundle_version(self) -> None:
+        decision = _decide(_bundle(), {"userId": "user-abc"}, DEFAULTS)
+        assert decision.metadata.config_version == "2024-01-01T00:00:00.000Z"
+
+    def test_none_bundle_has_no_config_version(self) -> None:
+        decision = _decide(None, {"userId": "user-abc"}, DEFAULTS)
+        assert decision.metadata.config_version is None

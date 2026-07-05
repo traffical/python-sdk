@@ -96,6 +96,10 @@ def _canonical_actual_layer(layer: LayerMetadata) -> dict[str, Any]:
         entry["unitKey"] = layer.unit_key
     if layer.unit_key_value is not None:
         entry["unitKeyValue"] = layer.unit_key_value
+    if layer.probability is not None:
+        entry["probability"] = layer.probability
+    if layer.model_version is not None:
+        entry["modelVersion"] = layer.model_version
     if layer.attribution_only:
         entry["attributionOnly"] = True
     return entry

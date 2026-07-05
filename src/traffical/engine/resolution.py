@@ -105,7 +105,8 @@ def _dynamic_allocation(policy_id: str, index: int) -> Allocation:
 
 def _resolve_per_entity_policy(
     bundle: ConfigBundle, policy: Policy, context: Context, unit_key_value: str
-) -> tuple[Allocation, str] | None:
+) -> tuple[Allocation, str, float] | None:
+    """(allocation, entity_id, weight the SDK actually used) or None when unresolvable."""
     entity_config = policy.entity_config
     if entity_config is None:
         return None
@@ -130,7 +131,7 @@ def _resolve_per_entity_policy(
     weights = _get_entity_weights(bundle, policy.id, entity_id, allocation_count)
     seed = f"{entity_id}:{unit_key_value}:{policy.id}"
     selected_index = weighted_selection(weights, seed)
-    return allocations[selected_index], entity_id
+    return allocations[selected_index], entity_id, weights[selected_index]
 
 
 def _find_matching_allocation(
@@ -140,6 +141,25 @@ def _find_matching_allocation(
         if is_in_bucket_range(bucket, allocation.bucket_range):
             return allocation
     return None
+
+
+def _valid_probability(probability: float) -> float | None:
+    """The propensity when within the event contract's (0, 1] domain; else None.
+
+    Out-of-domain values are omitted, never clamped — a clamped value would
+    fabricate a propensity that was not the one used for selection.
+    """
+    if 0 < probability <= 1:
+        return probability
+    return None
+
+
+def _bucket_range_share(allocation: Allocation, bucket_count: int) -> float | None:
+    """Bucket-based adaptive propensity: the allocation's share of all buckets."""
+    if bucket_count <= 0:
+        return None
+    start, end = allocation.bucket_range
+    return _valid_probability((end - start + 1) / bucket_count)
 
 
 def _apply_overrides(
@@ -211,6 +231,8 @@ def _resolve_internal(
 
         matched_policy: Policy | None = None
         matched_allocation: Allocation | None = None
+        matched_probability: float | None = None
+        matched_model_version: str | None = None
 
         for policy in layer.policies:
             if policy.state != "running":
@@ -225,27 +247,37 @@ def _resolve_internal(
                 continue
 
             if policy.contextual_model is not None:
-                ctx_allocation = resolve_contextual_policy(policy, context, layer_unit_value)
-                if ctx_allocation is not None:
+                ctx_resolution = resolve_contextual_policy(policy, context, layer_unit_value)
+                if ctx_resolution is not None:
                     matched_policy = policy
-                    matched_allocation = ctx_allocation
+                    matched_allocation = ctx_resolution.allocation
+                    matched_probability = _valid_probability(ctx_resolution.probability)
+                    # Model timestamp of the coefficients used: prefer the bundle
+                    # model's generatedAt, fall back to the policy stateVersion
+                    # (bumped whenever the contextual model is retrained).
+                    matched_model_version = (
+                        policy.contextual_model.model_version or policy.state_version
+                    )
                     matched_policies.append(policy)
                     if has_params:
-                        _apply_overrides(assignments, ctx_allocation.overrides)
+                        _apply_overrides(assignments, ctx_resolution.allocation.overrides)
                     break
 
             entity_config = policy.entity_config
             if entity_config is not None and entity_config.resolution_mode == "bundle":
                 result = _resolve_per_entity_policy(bundle, policy, context, layer_unit_value)
                 if result is not None:
-                    allocation, _entity_id = result
+                    allocation, _entity_id, weight = result
                     matched_policy = policy
                     matched_allocation = allocation
+                    matched_probability = _valid_probability(weight)
                     matched_policies.append(policy)
                     if has_params and entity_config.dynamic_allocations is None:
                         _apply_overrides(assignments, allocation.overrides)
                     break
             elif entity_config is not None and entity_config.resolution_mode == "edge":
+                # The edge worker selected the allocation; the weight it used is
+                # not visible here, so no propensity is recorded.
                 edge_result = edge_results.get(policy.id) if edge_results is not None else None
                 if edge_result is not None:
                     matched_policy = policy
@@ -265,6 +297,10 @@ def _resolve_internal(
                 if allocation_match is not None:
                     matched_policy = policy
                     matched_allocation = allocation_match
+                    if policy.kind == "adaptive":
+                        matched_probability = _bucket_range_share(
+                            allocation_match, bundle.hashing.bucket_count
+                        )
                     matched_policies.append(policy)
                     if has_params:
                         _apply_overrides(assignments, allocation_match.overrides)
@@ -281,6 +317,8 @@ def _resolve_internal(
                 allocation_key=matched_allocation.key if matched_allocation is not None else None,
                 unit_key=layer_unit_key,
                 unit_key_value=layer_unit_value if layer_unit_key is not None else None,
+                probability=matched_probability,
+                model_version=matched_model_version,
                 attribution_only=not has_params,
             )
         )
@@ -346,5 +384,6 @@ def decide(
             unit_key_value=result.unit_key_value,
             layers=result.layers,
             filtered_context=_filter_context(context, result.matched_policies),
+            config_version=bundle.version if bundle is not None else None,
         ),
     )

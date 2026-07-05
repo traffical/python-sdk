@@ -131,9 +131,12 @@ def test_decide_and_track_exposure_enqueue_well_formed_events(
     assert exposure["assignments"] == EXPECTED_BASIC
     assert exposure["sdkName"] == "python"
     assert exposure["id"].startswith("exp_")
+    assert exposure["configVersion"] == basic_bundle["version"]
     for layer in exposure["layers"]:
         assert isinstance(layer["layerId"], str)
         assert isinstance(layer["bucket"], int)
+        assert "probability" not in layer  # static policies carry no propensity
+        assert "modelVersion" not in layer
     assert {layer["layerId"] for layer in exposure["layers"]} == {"layer_ui", "layer_pricing"}
 
 
@@ -150,6 +153,7 @@ def test_decision_events_are_tracked_and_deduplicated(basic_bundle: dict[str, An
     assert len(decisions) == 1
     assert decisions[0]["id"] == first.decision_id
     assert decisions[0]["requestedParameters"] == list(DEFAULTS)
+    assert decisions[0]["configVersion"] == basic_bundle["version"]
     latency = decisions[0]["latencyMs"]
     assert isinstance(latency, int) and not isinstance(latency, bool)
 
@@ -226,6 +230,10 @@ def test_initial_bundle_offline_with_assignment_logger(basic_bundle: dict[str, A
     assert entry.decision_id == decision.decision_id
     assert entry.sdk_name == "python"
     assert entry.id is not None and entry.id.startswith("asn_")
+    assert isinstance(entry.bucket, int) and 0 <= entry.bucket < 1000
+    assert entry.probability is None  # static policies carry no propensity
+    assert entry.model_version is None
+    assert entry.config_version == basic_bundle["version"]
 
 
 def test_assignment_logger_dedup_can_be_disabled(basic_bundle: dict[str, Any]) -> None:
@@ -265,6 +273,50 @@ def test_events_carry_attribution_only_layers_with_flag(basic_bundle: dict[str, 
     assert decision_layers["layer_pricing"]["attributionOnly"] is True
 
 
+def test_contextual_exposure_carries_probability_and_model_version(
+    fixture_loader: Callable[[str], Any],
+) -> None:
+    bundle = fixture_loader("bundle_contextual")
+    bundle["layers"][0]["policies"][0]["contextualModel"]["generatedAt"] = (
+        "2026-07-01T00:00:00.000Z"
+    )
+    captured: list[AssignmentLogEntry] = []
+    recorder = EdgeRecorder(bundle)
+    context = {"userId": "user-abc", "engagement_score": 5, "device_type": "mobile"}
+    with TrafficalClient(make_options(recorder, assignment_logger=captured.append)) as client:
+        assert client.wait_for_ready(timeout=5.0)
+        decision = client.decide(context, {"ui.heroVariant": "default"})
+        client.track_exposure(decision)
+        assert client.flush_events(timeout=5.0)
+
+    exposure = recorder.events_of_type("exposure")[0]
+    (layer,) = exposure["layers"]
+    assert layer["layerId"] == "layer_hero"
+    assert 0 < layer["probability"] <= 1
+    assert layer["modelVersion"] == "2026-07-01T00:00:00.000Z"
+    assert exposure["configVersion"] == bundle["version"]
+
+    decision_event = recorder.events_of_type("decision")[0]
+    (decision_layer,) = decision_event["layers"]
+    assert decision_layer["probability"] == layer["probability"]
+    assert decision_layer["modelVersion"] == layer["modelVersion"]
+
+    assert [entry.type for entry in captured] == ["decision", "exposure"]
+    for entry in captured:
+        assert entry.bucket == layer["bucket"]
+        assert entry.probability == layer["probability"]
+        assert entry.model_version == "2026-07-01T00:00:00.000Z"
+        assert entry.config_version == bundle["version"]
+
+    row = captured[1].to_row()
+    assert row["bucket"] == layer["bucket"]
+    assert row["propensity"] == layer["probability"]
+    assert row["model_version"] == "2026-07-01T00:00:00.000Z"
+    assert row["config_version"] == bundle["version"]
+    assert row["assignment_id"] == captured[1].id
+    assert "probability" not in row  # warehouse rows spell it propensity
+
+
 def test_layer_wire_round_trips_attribution_only() -> None:
     from traffical.client import layer_from_wire, layer_to_wire
 
@@ -277,7 +329,26 @@ def test_layer_wire_round_trips_attribution_only() -> None:
     assert "attributionOnly" not in layer_to_wire(plain)
 
 
+def test_layer_wire_round_trips_probability_and_model_version() -> None:
+    from traffical.client import layer_from_wire, layer_to_wire
+
+    enriched = layer_from_wire(
+        {"layerId": "l1", "bucket": 5, "probability": 0.25, "modelVersion": "2026-07-01T00:00:00Z"}
+    )
+    assert enriched.probability == 0.25
+    assert enriched.model_version == "2026-07-01T00:00:00Z"
+    wire = layer_to_wire(enriched)
+    assert wire["probability"] == 0.25
+    assert wire["modelVersion"] == "2026-07-01T00:00:00Z"
+
+    plain = layer_to_wire(layer_from_wire({"layerId": "l2", "bucket": 1}))
+    assert "probability" not in plain
+    assert "modelVersion" not in plain
+
+
 def build_resolve_response(case: dict[str, Any]) -> dict[str, Any]:
+    # The control-plane resolve endpoint reports the config version it
+    # evaluated against as a top-level stateVersion (never configVersion).
     return {
         "decisionId": "dec_srv_1",
         "assignments": case["expectedAssignments"],
@@ -306,6 +377,7 @@ def test_server_mode_round_trip(fixture_loader: Callable[[str], Any]) -> None:
         assert decision.decision_id == "dec_srv_1"
         assert decision.assignments == case["expectedAssignments"]
         assert decision.metadata.unit_key_value == context["userId"]
+        assert decision.metadata.config_version == "v-test"
         layers = {layer.layer_id: layer for layer in decision.metadata.layers}
         assert layers["layer_standard"].policy_id == "policy_standard"
         assert layers["layer_standard"].allocation_name == "control"
@@ -315,6 +387,38 @@ def test_server_mode_round_trip(fixture_loader: Callable[[str], Any]) -> None:
     assert body["context"] == context
     assert body["env"] == "production"
     assert body["parameters"] == list(defaults)
+
+
+def test_server_mode_events_carry_state_version_as_config_version(
+    fixture_loader: Callable[[str], Any],
+) -> None:
+    case = resolve_fixture_case(fixture_loader)
+    recorder = EdgeRecorder(resolve_response=build_resolve_response(case))
+    options = make_options(recorder, evaluation_mode="server")
+    with TrafficalClient(options) as client:
+        decision = client.decide(case["request"]["context"], {"ui.color": "#FFFFFF"})
+        client.track_exposure(decision)
+        assert client.flush_events(timeout=5.0)
+
+    assert recorder.events_of_type("decision")[0]["configVersion"] == "v-test"
+    assert recorder.events_of_type("exposure")[0]["configVersion"] == "v-test"
+
+
+def test_resolve_response_config_version_falls_back_to_state_version() -> None:
+    from traffical.client import decision_from_resolve_response
+
+    meta = {"unitKeyValue": "user-abc", "layers": []}
+
+    explicit = decision_from_resolve_response(
+        {"metadata": meta, "configVersion": "cfg-1", "stateVersion": "v-1"}, {}
+    )
+    assert explicit.metadata.config_version == "cfg-1"
+
+    fallback = decision_from_resolve_response({"metadata": meta, "stateVersion": "v-1"}, {})
+    assert fallback.metadata.config_version == "v-1"
+
+    absent = decision_from_resolve_response({"metadata": meta}, {})
+    assert absent.metadata.config_version is None
 
 
 def test_server_mode_fail_open(fixture_loader: Callable[[str], Any]) -> None:

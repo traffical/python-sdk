@@ -146,12 +146,20 @@ class AllocationCoefficients:
 
 @dataclass(frozen=True)
 class ContextualModel:
-    """Contextual bandit model for SDK-side scoring (linear_contextual policies)."""
+    """Contextual bandit model for SDK-side scoring (linear_contextual policies).
+
+    ``model_version`` is the training timestamp of the coefficients
+    (trainingSummary.generatedAt); the wire bundle carries it as
+    ``generatedAt`` (``modelVersion`` accepted as an alias spelling). When
+    both are absent, the resolution engine falls back to the policy's
+    ``stateVersion`` for exposure logging.
+    """
 
     gamma: float
     action_probability_floor: float
     default_allocation_score: float
     coefficients: dict[str, AllocationCoefficients]
+    model_version: str | None = None
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> ContextualModel:
@@ -163,6 +171,7 @@ class ContextualModel:
                 name: AllocationCoefficients.from_dict(coefs)
                 for name, coefs in (data.get("coefficients") or {}).items()
             },
+            model_version=data.get("generatedAt") or data.get("modelVersion"),
         )
 
 
@@ -397,7 +406,14 @@ class LayerMetadata:
 
     ``bucket`` is -1 when the layer's unit key value could not be resolved.
     ``unit_key``/``unit_key_value`` are set only when the layer overrides the
-    project default unit key. ``attribution_only`` marks layers resolved for
+    project default unit key. ``probability`` is the propensity of the chosen
+    allocation at decision time (floored-softmax probability for contextual
+    policies, bucket-range share for other adaptive policies, the weight
+    actually used for bundle-mode per-entity policies; None for static
+    policies and edge-mode per-entity results). ``model_version`` is set only
+    for contextual matches: the training timestamp of the model used (the
+    bundle model's ``generatedAt``, falling back to the policy's
+    ``stateVersion``). ``attribution_only`` marks layers resolved for
     attribution without any requested parameters (skipped by track_exposure).
     """
 
@@ -410,17 +426,24 @@ class LayerMetadata:
     allocation_key: str | None = None
     unit_key: str | None = None
     unit_key_value: str | None = None
+    probability: float | None = None
+    model_version: str | None = None
     attribution_only: bool = False
 
 
 @dataclass(frozen=True)
 class DecisionMetadata:
-    """Metadata about a decision: timestamp, unit key, per-layer resolution, filtered context."""
+    """Metadata about a decision: timestamp, unit key, per-layer resolution, filtered context.
+
+    ``config_version`` is the ``version`` of the config bundle the decision
+    was evaluated against (None when no bundle was available).
+    """
 
     timestamp: str
     unit_key_value: str
     layers: tuple[LayerMetadata, ...]
     filtered_context: dict[str, Any] | None = None
+    config_version: str | None = None
 
 
 @dataclass(frozen=True)

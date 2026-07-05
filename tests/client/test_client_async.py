@@ -141,6 +141,7 @@ async def test_async_server_mode_round_trip(fixture_loader: Callable[[str], Any]
         assert decision.decision_id == "dec_srv_1"
         assert decision.assignments == case["expectedAssignments"]
         assert decision.metadata.unit_key_value == context["userId"]
+        assert decision.metadata.config_version == "v-test"
 
     body = recorder.resolve_requests[0]
     assert body["context"] == context

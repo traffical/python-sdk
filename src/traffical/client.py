@@ -64,6 +64,8 @@ def layer_to_wire(layer: LayerMetadata) -> dict[str, Any]:
         "allocationKey": layer.allocation_key,
         "unitKey": layer.unit_key,
         "unitKeyValue": layer.unit_key_value,
+        "probability": layer.probability,
+        "modelVersion": layer.model_version,
     }
     wire.update({key: value for key, value in optional.items() if value is not None})
     if layer.attribution_only:
@@ -82,6 +84,8 @@ def layer_from_wire(data: Mapping[str, Any]) -> LayerMetadata:
         allocation_key=data.get("allocationKey"),
         unit_key=data.get("unitKey"),
         unit_key_value=data.get("unitKeyValue"),
+        probability=data.get("probability"),
+        model_version=data.get("modelVersion"),
         attribution_only=bool(data.get("attributionOnly", False)),
     )
 
@@ -100,7 +104,12 @@ def overlay_assignments(
 def decision_from_resolve_response(
     data: Mapping[str, Any], defaults: Mapping[str, ParameterValue]
 ) -> Decision:
-    """Maps a ServerResolveResponse payload onto an engine Decision."""
+    """Maps a ServerResolveResponse payload onto an engine Decision.
+
+    The resolve endpoint reports the config version it evaluated against as a
+    top-level ``stateVersion``; explicit ``configVersion`` keys win when
+    present (JS/PHP/iOS parity).
+    """
     meta = data.get("metadata") or {}
     return Decision(
         decision_id=data.get("decisionId") or new_decision_id(),
@@ -110,6 +119,9 @@ def decision_from_resolve_response(
             unit_key_value=meta.get("unitKeyValue") or "",
             layers=tuple(layer_from_wire(item) for item in meta.get("layers") or ()),
             filtered_context=meta.get("filteredContext"),
+            config_version=data.get("configVersion")
+            or meta.get("configVersion")
+            or data.get("stateVersion"),
         ),
     )
 
@@ -161,6 +173,8 @@ def build_exposure_event(
         "sdkName": SDK_NAME,
         "sdkVersion": SDK_VERSION,
     }
+    if decision.metadata.config_version is not None:
+        event["configVersion"] = decision.metadata.config_version
     if decision.metadata.filtered_context is not None:
         event["context"] = decision.metadata.filtered_context
     return event
@@ -190,6 +204,8 @@ def build_decision_event(
         "sdkName": SDK_NAME,
         "sdkVersion": SDK_VERSION,
     }
+    if decision.metadata.config_version is not None:
+        event["configVersion"] = decision.metadata.config_version
     if decision.metadata.filtered_context is not None:
         event["context"] = decision.metadata.filtered_context
     return event

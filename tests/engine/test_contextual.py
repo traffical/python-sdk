@@ -271,7 +271,40 @@ class TestResolveContextualPolicy:
         policy = self._policy(model, allocations)
         for unit in ("user-1", "user-2", "user-3", "user-4", "user-5"):
             selected = resolve_contextual_policy(policy, {}, unit)
-            assert selected is not None and selected.name == "winner"
+            assert selected is not None and selected.allocation.name == "winner"
+            assert selected.probability == pytest.approx(1.0, abs=1e-9)
+
+    def test_probability_is_floored_softmax_of_chosen_allocation(self) -> None:
+        model = ContextualModel(
+            gamma=1.0,
+            action_probability_floor=0.1,
+            default_allocation_score=0.0,
+            coefficients={"a": coeffs(intercept=3.0), "b": coeffs(intercept=0.0)},
+        )
+        allocations = (
+            Allocation(name="a", bucket_range=(0, 499), overrides={}),
+            Allocation(name="b", bucket_range=(500, 999), overrides={}),
+        )
+        policy = self._policy(model, allocations)
+        floored = apply_probability_floor(softmax_probabilities([3.0, 0.0], 1.0), 0.1)
+        by_name = dict(zip(("a", "b"), floored, strict=True))
+        for unit in ("user-1", "user-2", "user-3", "user-4", "user-5"):
+            selected = resolve_contextual_policy(policy, {}, unit)
+            assert selected is not None
+            assert 0 < selected.probability <= 1
+            assert selected.probability == pytest.approx(
+                by_name[selected.allocation.name], abs=1e-12
+            )
+
+    def test_single_allocation_probability_is_one(self) -> None:
+        model = ContextualModel(
+            gamma=1.0, action_probability_floor=0.0, default_allocation_score=0.0, coefficients={}
+        )
+        only = Allocation(name="only", bucket_range=(0, 999), overrides={})
+        policy = self._policy(model, (only,))
+        selected = resolve_contextual_policy(policy, {}, "user-1")
+        assert selected is not None
+        assert selected.probability == 1.0
 
 
 def _conformance_cases(
@@ -317,6 +350,8 @@ class TestSpecVectors:
     ) -> None:
         bundle, cases = _conformance_cases(fixture_loader, expected_name)
         policy = bundle.layers[0].policies[0]
+        model = policy.contextual_model
+        assert model is not None
         for tc in cases:
             label = f"{expected_name}::{tc['name']}"
             context = tc["context"]
@@ -324,6 +359,19 @@ class TestSpecVectors:
 
             selected = resolve_contextual_policy(policy, context, unit_value)
             assert selected is not None, label
-            assert selected.name == tc["expectedAllocation"], label
+            assert selected.allocation.name == tc["expectedAllocation"], label
             for key, value in tc["expectedAssignments"].items():
-                assert selected.overrides[key] == value, label
+                assert selected.allocation.overrides[key] == value, label
+
+            scoring = tc["expectedScoring"]
+            if "probabilities" in scoring:
+                floored = apply_probability_floor(
+                    softmax_probabilities(
+                        compute_contextual_scores(model, policy.allocations, context), model.gamma
+                    ),
+                    model.action_probability_floor,
+                )
+                chosen_index = [a.name for a in policy.allocations].index(selected.allocation.name)
+                assert selected.probability == pytest.approx(floored[chosen_index], abs=1e-12), (
+                    label
+                )
