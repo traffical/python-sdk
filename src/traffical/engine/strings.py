@@ -59,10 +59,32 @@ def js_number_to_string(value: float) -> str:
     return sign + mantissa + "e" + exp_sign + str(abs(exponent))
 
 
+def _int_to_double(value: int) -> float:
+    """``float(value)`` guarded against OverflowError for out-of-range integers.
+
+    JS has a single Number type, so an integer unit-key value is the IEEE-754
+    double it parses to. A Python ``int`` can exceed the double range (and even
+    the float64 range); rather than crash the host we saturate to +/-Infinity,
+    exactly as ``Number(hugeInt)`` would.
+    """
+    try:
+        return float(value)
+    except OverflowError:
+        return math.inf if value > 0 else -math.inf
+
+
 def js_string(value: Any) -> str:
-    """Mirrors JS ``String()`` for the scalar context values used by the engine."""
+    """Mirrors JS ``String()`` for the scalar context values used by the engine.
+
+    S2: both integers and floats are routed through the double-based
+    ``Number::toString`` path, so a numeric unit key (e.g. an integer beyond
+    2^53) produces the same string — and therefore the same bucket — on every
+    SDK, regardless of how the host parsed the JSON number.
+    """
     if isinstance(value, bool):
         return "true" if value else "false"
+    if isinstance(value, int):
+        return js_number_to_string(_int_to_double(value))
     if isinstance(value, float):
         return js_number_to_string(value)
     return str(value)

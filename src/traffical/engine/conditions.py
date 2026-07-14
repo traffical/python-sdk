@@ -2,27 +2,27 @@
 
 A policy's conditions are AND-ed; an empty condition list always matches.
 Field lookup uses dot-path notation into nested mappings/sequences
-(e.g. "user.name", "tags.0"). Unknown operators fail safe (no match).
-Operators: eq, neq, in, nin, gt, gte, lt, lte, contains, startsWith,
-endsWith, regex (re.search semantics of JS RegExp.test; invalid pattern ->
-False), exists, notExists (None and missing are both "not existing").
+(e.g. "user.name", "tags.0", "tags.length"). Unknown operators fail safe
+(no match). Operators: eq, neq, in, nin, gt, gte, lt, lte, contains,
+startsWith, endsWith, regex (re.search semantics of JS RegExp.test; invalid
+pattern -> False), exists, notExists (None and missing are both "not
+existing").
 
-Semantics mirror the JS reference engine exactly:
+Semantics are STRICTLY typed (spec 0.7.0 S3), mirroring the reference engine:
 - eq/neq/in/nin use JS strict equality: numbers compare by value
   (1 == 1.0), bools are not numbers (True != 1), strings never equal
   numbers, and dicts/lists compare by identity (reference semantics).
   A missing field (JS undefined) is distinct from an explicit None
   (JS null): `eq None` matches a null field but not a missing one.
-- gt/gte/lt/lte require a numeric context value (bool excluded); the
-  condition value is coerced with JS ToNumber rules (None -> 0,
-  True -> 1, numeric strings parsed, otherwise NaN -> no match).
+- gt/gte/lt/lte require the context value AND the condition threshold to
+  BOTH be numbers (bool excluded). No coercion: a string threshold, a null
+  threshold, or an omitted `value` never matches (S5).
 - contains/startsWith/endsWith/regex require string context and
   condition values.
 """
 
 from __future__ import annotations
 
-import math
 import re
 from collections.abc import Mapping, Sequence
 from typing import Any, Final
@@ -42,10 +42,6 @@ class _Undefined:
 _UNDEFINED: Final = _Undefined()
 
 _CANONICAL_INDEX: Final = re.compile(r"0|[1-9][0-9]*")
-_DECIMAL_NUMBER: Final = re.compile(r"[+-]?(?:[0-9]+\.?[0-9]*|\.[0-9]+)(?:[eE][+-]?[0-9]+)?")
-_HEX_NUMBER: Final = re.compile(r"0[xX][0-9a-fA-F]+")
-_OCTAL_NUMBER: Final = re.compile(r"0[oO][0-7]+")
-_BINARY_NUMBER: Final = re.compile(r"0[bB][01]+")
 
 
 def get_nested_value(obj: Context, path: str) -> Any:
@@ -70,11 +66,13 @@ def evaluate_condition(condition: Condition, context: Context) -> bool:
     if op == "nin":
         return values is None or not _includes(values, context_value)
     if op in ("gt", "gte", "lt", "lte"):
-        if not _is_number(context_value):
+        # S3 strict typing: a relational op matches only when BOTH the context
+        # value and the condition's threshold are numbers. No coercion.
+        # S5: an omitted `value` (or any non-numeric one) never matches — a
+        # missing threshold MUST NOT be coerced to 0.
+        if not _is_number(context_value) or not _is_number(value):
             return False
-        bound = _to_number(value)
-        if bound is None:
-            return False
+        bound = float(value)
         left = float(context_value)
         if op == "gt":
             return left > bound
@@ -125,7 +123,11 @@ def _lookup(obj: Context, path: str) -> Any:
         if isinstance(current, Mapping):
             current = current.get(part, _UNDEFINED)
         elif isinstance(current, Sequence) and not isinstance(current, (str, bytes)):
-            if _CANONICAL_INDEX.fullmatch(part) and int(part) < len(current):
+            # S3: arrays expose `.length` (mirrors the JS reference
+            # getNestedValue) in addition to numeric-string indexing.
+            if part == "length":
+                current = len(current)
+            elif _CANONICAL_INDEX.fullmatch(part) and int(part) < len(current):
                 current = current[int(part)]
             else:
                 return _UNDEFINED
@@ -155,34 +157,3 @@ def _includes(haystack: Sequence[Any], needle: Any) -> bool:
 
 def _is_number(value: Any) -> bool:
     return isinstance(value, (int, float)) and not isinstance(value, bool)
-
-
-def _to_number(value: Any) -> float | None:
-    """JS ToNumber for JSON-representable values; None stands in for NaN."""
-    if isinstance(value, bool):
-        return 1.0 if value else 0.0
-    if isinstance(value, (int, float)):
-        return float(value)
-    if value is None:
-        return 0.0
-    if isinstance(value, str):
-        return _string_to_number(value)
-    return None
-
-
-def _string_to_number(value: str) -> float | None:
-    text = value.strip()
-    if text == "":
-        return 0.0
-    if _HEX_NUMBER.fullmatch(text):
-        return float(int(text, 16))
-    if _OCTAL_NUMBER.fullmatch(text):
-        return float(int(text, 8))
-    if _BINARY_NUMBER.fullmatch(text):
-        return float(int(text, 2))
-    body = text[1:] if text[0] in "+-" else text
-    if body == "Infinity":
-        return -math.inf if text[0] == "-" else math.inf
-    if _DECIMAL_NUMBER.fullmatch(text):
-        return float(text)
-    return None

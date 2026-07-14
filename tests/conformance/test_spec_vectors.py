@@ -21,10 +21,11 @@ from functools import cache
 from typing import Any
 
 import pytest
-from conftest import load_fixture
+from conftest import load_fixture, sdk_spec_path
 
 from traffical.engine.hashing import compute_bucket
 from traffical.engine.resolution import EdgeResult, decide, resolve_parameters
+from traffical.engine.strings import js_string
 from traffical.engine.types import (
     ConfigBundle,
     Context,
@@ -39,12 +40,23 @@ FixtureLoader = Callable[[str], Any]
 SUITES = (
     "expected_basic",
     "expected_conditions",
+    "expected_conditions_omitted",
     "expected_unicode",
     "expected_per_layer_unit_key",
+    "expected_empty_unit_key",
+    "expected_numeric_unit_key",
     "expected_edge_policies",
     "expected_contextual",
     "expected_contextual_boundary",
+    "expected_contextual_gamma_zero",
+    "expected_contextual_high_floor",
 )
+
+
+def _spec_fixtures_available() -> bool:
+    """True when the sdk-spec fixtures checkout is present (else conformance skips)."""
+    return (sdk_spec_path() / "test-vectors" / "fixtures").is_dir()
+
 
 DECISION_ID = "dec_00000000000000000000000000"
 TIMESTAMP = "2024-01-01T00:00:00.000Z"
@@ -56,6 +68,10 @@ def _bundle(bundle_name: str) -> ConfigBundle:
 
 
 def _spec_cases() -> list[Any]:
+    if not _spec_fixtures_available():
+        return [
+            pytest.param("", {}, marks=pytest.mark.skip(reason="sdk-spec fixtures not checked out"))
+        ]
     params: list[Any] = []
     for suite in SUITES:
         expected = load_fixture(suite)
@@ -158,7 +174,10 @@ def _run_case(
         assert layer is not None, f"{label}: missing layer {layer_id}"
         assert layer.bucket == info["bucket"], f"{label}: bucket mismatch for {layer_id}"
         if info["bucket"] >= 0 and layer.unit_key is None:
-            unit_value = str(context.get(bundle.hashing.unit_key) or "")
+            raw_unit = context.get(bundle.hashing.unit_key)
+            # S2: stringify via the canonical Number::toString path, not str(),
+            # so numeric unit keys recompute the same bucket the engine used.
+            unit_value = "" if raw_unit is None else js_string(raw_unit)
             assert (
                 compute_bucket(unit_value, layer_id, bundle.hashing.bucket_count) == info["bucket"]
             ), f"{label}: compute_bucket mismatch for {layer_id}"
@@ -180,6 +199,20 @@ def _run_case(
         ]
         assert case["expectedAllocation"] in names, (
             f"{label}: expected allocation {case['expectedAllocation']} not in {names}"
+        )
+
+    scoring = case.get("expectedScoring")
+    if scoring is not None and "selectedIndex" in scoring and "probabilities" in scoring:
+        # S6: the matched contextual layer's logged propensity is the chosen
+        # allocation's floored-softmax probability. Locks safeGamma/effectiveFloor.
+        idx = scoring["selectedIndex"]
+        expected_prob = scoring["probabilities"][idx]
+        propensity_layers = [
+            layer for layer in decision.metadata.layers if layer.probability is not None
+        ]
+        assert propensity_layers, f"{label}: expected a propensity-bearing layer"
+        assert propensity_layers[0].probability == pytest.approx(expected_prob, abs=1e-6), (
+            f"{label}: propensity {propensity_layers[0].probability} != {expected_prob}"
         )
 
 
@@ -262,6 +295,10 @@ def _kv_entity_weights(
 
 
 def _resolve_cases() -> list[Any]:
+    if not _spec_fixtures_available():
+        return [
+            pytest.param({}, {}, marks=pytest.mark.skip(reason="sdk-spec fixtures not checked out"))
+        ]
     expected = load_fixture("expected_resolve")
     return [
         pytest.param(expected, case, id=f"expected_resolve-{case['name']}")
