@@ -52,6 +52,12 @@ def coerce_bundle(value: ConfigBundle | Mapping[str, Any]) -> ConfigBundle:
     try:
         return ConfigBundle.from_dict(value)
     except (KeyError, TypeError, ValueError) as exc:
+        # S8 (malformed-bundle DISCARD): a payload that parses as JSON but is
+        # semantically malformed (missing required keys, bucketCount < 1,
+        # missing/empty hashing.unitKey — see HashingConfig.from_dict) is
+        # treated as a fetch failure. Raising here means the poller's error
+        # path runs: it backs off and does NOT call set_bundle(), so the
+        # last-good cached bundle is kept rather than replaced with garbage.
         raise ConfigSourceError(f"invalid config bundle payload: {exc}") from exc
 
 

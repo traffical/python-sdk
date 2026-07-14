@@ -47,9 +47,21 @@ class HashingConfig:
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> HashingConfig:
+        # S8 (malformed-bundle DISCARD): a bundle whose hashing config is
+        # semantically unusable must be rejected at ingest, not silently
+        # accepted and served. ``bucketCount`` must be a real int >= 1 (bool is
+        # not an int here) and ``unitKey`` must be a present, non-empty string.
+        # Callers wrap the resulting ValueError into a fetch failure so the
+        # last-good cached bundle is kept instead of being replaced.
+        unit_key = data.get("unitKey")
+        if not isinstance(unit_key, str) or not unit_key.strip():
+            raise ValueError("hashing.unitKey must be a non-empty string")
+        bucket_count = data.get("bucketCount")
+        if isinstance(bucket_count, bool) or not isinstance(bucket_count, int) or bucket_count < 1:
+            raise ValueError(f"hashing.bucketCount must be an int >= 1, got {bucket_count!r}")
         return cls(
-            unit_key=data["unitKey"],
-            bucket_count=data["bucketCount"],
+            unit_key=unit_key,
+            bucket_count=bucket_count,
             algorithm=data.get("algorithm") or "sha256-v2",
         )
 

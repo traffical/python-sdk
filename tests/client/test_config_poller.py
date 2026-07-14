@@ -12,6 +12,7 @@ from traffical.config import (
     AsyncBundleStore,
     AsyncConfigPoller,
     BundleStore,
+    CallableConfigSource,
     ConfigPoller,
     ConfigSourceError,
     DataAvailability,
@@ -121,6 +122,61 @@ class TestPollOnce:
 
         assert low.poll_once() == pytest.approx(90.0)
         assert high.poll_once() == pytest.approx(110.0)
+
+
+class TestMalformedBundleDiscard:
+    """S8: a fetched-but-semantically-malformed bundle is discarded (treated as a
+    fetch failure); the last-good cached bundle is kept, never replaced or dropped
+    to defaults."""
+
+    @staticmethod
+    def _malformed(
+        loader: Callable[[str], Any], mutate: Callable[[dict[str, Any]], Any]
+    ) -> dict[str, Any]:
+        data: dict[str, Any] = loader("bundle_basic")
+        data["hashing"] = mutate(dict(data["hashing"]))
+        return data
+
+    @pytest.mark.parametrize(
+        "mutate",
+        [
+            pytest.param(lambda h: {**h, "bucketCount": 0}, id="bucketCount=0"),
+            pytest.param(lambda h: {**h, "bucketCount": -5}, id="bucketCount=-5"),
+            pytest.param(
+                lambda h: {k: v for k, v in h.items() if k != "unitKey"}, id="missing-unitKey"
+            ),
+        ],
+    )
+    def test_malformed_fetch_keeps_last_good_bundle(
+        self,
+        bundle: ConfigBundle,
+        fixture_loader: Callable[[str], Any],
+        mutate: Callable[[dict[str, Any]], Any],
+    ) -> None:
+        store = BundleStore(initial=bundle)
+        assert store.bundle is bundle
+        assert store.availability is DataAvailability.CACHED
+
+        malformed = self._malformed(fixture_loader, mutate)
+        source = CallableConfigSource(lambda: malformed)
+        poller = ConfigPoller(source, store, interval=60.0, backoff_initial=1.0, rng=fixed_rng)
+
+        delay = poller.poll_once()
+
+        # The malformed bundle raises ConfigSourceError inside fetch(), so the
+        # poller's error path runs: backoff, no set_bundle().
+        assert poller.consecutive_failures == 1
+        assert delay == 1.0
+        # The good bundle is still served, not replaced and not dropped to defaults.
+        assert store.bundle is bundle
+        assert store.availability is DataAvailability.CACHED
+
+    def test_malformed_bundle_is_rejected_at_ingest(
+        self, fixture_loader: Callable[[str], Any]
+    ) -> None:
+        malformed = self._malformed(fixture_loader, lambda h: {**h, "bucketCount": 0})
+        with pytest.raises(ConfigSourceError, match="bucketCount"):
+            CallableConfigSource(lambda: malformed).fetch()
 
 
 class TestThreadLifecycle:
