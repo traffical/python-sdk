@@ -10,7 +10,7 @@ from traffical import (
     ConfigSourceError,
     EvaluationMode,
     TrafficalClient,
-    TrafficalOptions,
+    TrafficalClientOptions,
 )
 
 
@@ -20,12 +20,12 @@ def test_all_names_resolve() -> None:
 
 
 def test_constructor_error_is_catchable_via_top_level_import() -> None:
-    options = TrafficalOptions(
+    options = TrafficalClientOptions(
         api_key="k",
         project_id="p",
         env="e",
         org_id="o",
-        initial_bundle={"bad": "payload"},
+        local_config={"bad": "payload"},
     )
     with pytest.raises(ConfigSourceError):
         TrafficalClient(options)

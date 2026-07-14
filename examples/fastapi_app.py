@@ -30,7 +30,7 @@ from pathlib import Path
 
 from fastapi import FastAPI, Request
 
-from traffical import TrafficalClient, TrafficalOptions
+from traffical import TrafficalClient, TrafficalClientOptions
 from traffical.config import FileConfigSource
 
 
@@ -43,7 +43,7 @@ def bundle_path() -> Path:
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     client = TrafficalClient(
-        TrafficalOptions(
+        TrafficalClientOptions(
             api_key="sk_example",
             project_id="proj_test",
             env="production",

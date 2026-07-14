@@ -1,6 +1,6 @@
 """Traffical Python SDK.
 
-Public surface: TrafficalClient / AsyncTrafficalClient / TrafficalOptions
+Public surface: TrafficalClient / AsyncTrafficalClient / TrafficalClientOptions
 plus the engine result types, the BYO assignment-logger types and the
 exceptions raised by the public constructors. The pure engine lives in
 traffical.engine.
@@ -22,7 +22,7 @@ from traffical.events.assignments import (
     AssignmentLogger,
     AssignmentType,
 )
-from traffical.options import SDK_VERSION, EvaluationMode, TrafficalOptions
+from traffical.options import SDK_VERSION, EvaluationMode, TrafficalClientOptions
 
 __version__ = SDK_VERSION
 
@@ -40,6 +40,6 @@ __all__ = [
     "LayerMetadata",
     "ParameterValue",
     "TrafficalClient",
-    "TrafficalOptions",
+    "TrafficalClientOptions",
     "__version__",
 ]

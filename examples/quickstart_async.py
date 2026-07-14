@@ -15,7 +15,7 @@ import asyncio
 import os
 from pathlib import Path
 
-from traffical import AsyncTrafficalClient, TrafficalOptions
+from traffical import AsyncTrafficalClient, TrafficalClientOptions
 from traffical.config import FileConfigSource
 
 
@@ -26,7 +26,7 @@ def bundle_path() -> Path:
 
 
 async def main() -> None:
-    options = TrafficalOptions(
+    options = TrafficalClientOptions(
         api_key="sk_example",
         project_id="proj_test",
         env="production",

@@ -28,6 +28,7 @@ from traffical.client import (
     overlay_assignments,
     resolve_headers,
     resolve_request_body,
+    surviving_exposure_layers,
     utc_now_iso,
 )
 from traffical.config.poller import DEFAULT_INTERVAL_SECONDS, AsyncConfigPoller
@@ -44,7 +45,7 @@ from traffical.events.dedup import (
     hash_assignments,
 )
 from traffical.events.logger import AsyncEventPipeline
-from traffical.options import SDK_NAME, SDK_VERSION, TrafficalOptions
+from traffical.options import SDK_NAME, SDK_VERSION, TrafficalClientOptions
 
 logger = logging.getLogger("traffical")
 
@@ -52,13 +53,13 @@ logger = logging.getLogger("traffical")
 class AsyncTrafficalClient:
     """Asyncio Traffical SDK client (bundle or server evaluation mode)."""
 
-    def __init__(self, options: TrafficalOptions) -> None:
+    def __init__(self, options: TrafficalClientOptions) -> None:
         self._options = options
         self._closed = False
         self._started = False
 
         initial: ConfigBundle | None = (
-            coerce_bundle(options.initial_bundle) if options.initial_bundle is not None else None
+            coerce_bundle(options.local_config) if options.local_config is not None else None
         )
         self._store = AsyncBundleStore(initial=initial)
 
@@ -76,32 +77,39 @@ class AsyncTrafficalClient:
                     env=options.env,
                     api_key=options.api_key,
                     base_url=options.base_url,
-                    timeout=options.request_timeout,
+                    timeout=options.request_timeout_seconds,
                     transport=options.transport,
                 )
                 self._owns_source = True
             self._source = source
             interval = (
-                options.poll_interval if options.poll_interval > 0 else DEFAULT_INTERVAL_SECONDS
+                options.poll_interval_seconds
+                if options.poll_interval_seconds > 0
+                else DEFAULT_INTERVAL_SECONDS
             )
             self._poller = AsyncConfigPoller(source, self._store, interval=interval)
         else:
             self._resolve_client = httpx.AsyncClient(
-                timeout=options.resolve_timeout, transport=options.async_transport
+                timeout=options.resolve_timeout_seconds, transport=options.async_transport
             )
 
         self._pipeline = AsyncEventPipeline(
             base_url=options.base_url,
             api_key=options.api_key,
             batch_size=options.event_batch_size,
-            flush_interval=options.event_flush_interval,
+            flush_interval=options.event_flush_interval_seconds,
             max_queue_size=options.event_max_queue_size,
             max_retries=options.event_max_retries,
-            request_timeout=options.request_timeout,
+            request_timeout=options.request_timeout_seconds,
             transport=options.async_transport,
             disable_cloud_events=options.disable_cloud_events,
         )
-        self._decision_dedup = DecisionDeduplicator(ttl_seconds=options.decision_dedup_ttl)
+        self._decision_dedup = DecisionDeduplicator(ttl_seconds=options.decision_dedup_ttl_seconds)
+        self._exposure_dedup = (
+            DecisionDeduplicator(ttl_seconds=options.exposure_session_ttl_seconds)
+            if options.deduplicate_exposures
+            else None
+        )
         self._decision_cache = DecisionCache()
         self._assignments = AssignmentLogEmitter(
             options.assignment_logger,
@@ -114,7 +122,7 @@ class AsyncTrafficalClient:
         )
 
     @property
-    def options(self) -> TrafficalOptions:
+    def options(self) -> TrafficalClientOptions:
         return self._options
 
     @property
@@ -126,7 +134,7 @@ class AsyncTrafficalClient:
         if self._closed or self._poller is None:
             return
         self._started = True
-        if self._options.poll_interval > 0:
+        if self._options.poll_interval_seconds > 0:
             self._poller.start()
         elif self._oneshot_task is None:
             self._oneshot_task = asyncio.get_running_loop().create_task(self._poller.poll_once())
@@ -189,10 +197,16 @@ class AsyncTrafficalClient:
         return decision
 
     def track_exposure(self, decision: Decision) -> None:
-        """Emits an exposure event for a previously made decision (fail-open)."""
+        """Emits at most one exposure event for a decision (S4; fail-open).
+
+        The event carries only newly-exposed, non-attributionOnly layers;
+        session-deduped layers are suppressed and no event is emitted when
+        nothing survives filtering.
+        """
         try:
             self._assignments.emit(decision, "exposure")
-            event = build_exposure_event(decision, self._options, utc_now_iso())
+            layers = surviving_exposure_layers(decision, self._exposure_dedup)
+            event = build_exposure_event(decision, self._options, utc_now_iso(), layers)
             if event is not None:
                 self._pipeline.emit(event)
         except Exception:
@@ -205,8 +219,19 @@ class AsyncTrafficalClient:
         *,
         decision_id: str | None = None,
         unit_key: str | None = None,
+        value: float | None = None,
+        values: Mapping[str, float] | None = None,
+        event_timestamp: str | None = None,
+        user_id: str | None = None,
+        anonymous_id: str | None = None,
+        session_id: str | None = None,
     ) -> None:
-        """Tracks a user event, auto-attributing from a cached decision (fail-open)."""
+        """Tracks a user event, auto-attributing from a cached decision (fail-open).
+
+        ``value``/``values`` carry primary and multi-objective numeric metrics;
+        ``event_timestamp`` records the original time for delayed events;
+        ``user_id``/``anonymous_id``/``session_id`` are optional identity fields.
+        """
         try:
             event = build_track_event(
                 event_name,
@@ -216,6 +241,12 @@ class AsyncTrafficalClient:
                 decision_id,
                 unit_key,
                 self._decision_cache.attribution(decision_id),
+                value=value,
+                values=values,
+                event_timestamp=event_timestamp,
+                user_id=user_id,
+                anonymous_id=anonymous_id,
+                session_id=session_id,
             )
             self._pipeline.emit(event)
         except Exception:

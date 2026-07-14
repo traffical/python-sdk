@@ -16,10 +16,10 @@ from test_client_sync import (
     resolve_fixture_case,
 )
 
-from traffical import AssignmentLogEntry, AsyncTrafficalClient, TrafficalOptions
+from traffical import AssignmentLogEntry, AsyncTrafficalClient, TrafficalClientOptions
 
 
-def make_async_options(recorder: EdgeRecorder, **overrides: Any) -> TrafficalOptions:
+def make_async_options(recorder: EdgeRecorder, **overrides: Any) -> TrafficalClientOptions:
     transport = httpx.MockTransport(recorder.handler)
     base: dict[str, Any] = {
         "api_key": "sk_test",
@@ -28,11 +28,11 @@ def make_async_options(recorder: EdgeRecorder, **overrides: Any) -> TrafficalOpt
         "org_id": "org_test",
         "transport": transport,
         "async_transport": transport,
-        "event_flush_interval": 60.0,
+        "event_flush_interval_seconds": 60.0,
         "event_batch_size": 100,
     }
     base.update(overrides)
-    return TrafficalOptions(**base)
+    return TrafficalClientOptions(**base)
 
 
 @pytest.fixture
@@ -60,7 +60,7 @@ async def test_async_decide_track_exposure_and_flush(basic_bundle: dict[str, Any
         assert decision.assignments == EXPECTED_BASIC
 
         client.track_exposure(decision)
-        client.track("purchase", {"value": 1.5}, decision_id=decision.decision_id)
+        client.track("purchase", value=1.5, decision_id=decision.decision_id)
         assert await client.flush_events(timeout=5.0)
 
     exposures = recorder.events_of_type("exposure")
@@ -106,8 +106,8 @@ async def test_async_initial_bundle_offline(basic_bundle: dict[str, Any]) -> Non
     recorder = EdgeRecorder(None, config_status=500)
     options = make_async_options(
         recorder,
-        initial_bundle=basic_bundle,
-        poll_interval=0,
+        local_config=basic_bundle,
+        poll_interval_seconds=0,
         disable_cloud_events=True,
         track_decisions=False,
         assignment_logger=captured.append,
