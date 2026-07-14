@@ -6,7 +6,14 @@ on:
   pull_request:
 
 env:
-  SDK_SPEC_VERSION: "0.5.0"
+  # The published npm pin the SDK conforms to. The stale-pin gate below fails
+  # CI when a newer sdk-spec tag exists, so this must be bumped in lockstep.
+  SDK_SPEC_VERSION: "0.7.0"
+  # TODO(release): sdk-spec 0.7.0 is not tagged/published yet, so CI consumes the
+  # drift-remediation branch to get the 0.7.0 fixtures + schemas. Once v0.7.0 is
+  # tagged, set SDK_SPEC_REF to "v0.7.0" (or restore the npm pack of
+  # @traffical/sdk-spec@${SDK_SPEC_VERSION}).
+  SDK_SPEC_REF: "drift-remediation-2026-07"
 
 jobs:
   test:
@@ -18,12 +25,15 @@ jobs:
     steps:
       - uses: actions/checkout@v6
 
-      - name: Fetch sdk-spec test vectors
-        run: |
-          npm pack "@traffical/sdk-spec@${SDK_SPEC_VERSION}"
-          mkdir -p .sdk-spec
-          tar -xzf "traffical-sdk-spec-${SDK_SPEC_VERSION}.tgz" -C .sdk-spec --strip-components=1
-          echo "TRAFFICAL_SDK_SPEC_PATH=${GITHUB_WORKSPACE}/.sdk-spec" >> "$GITHUB_ENV"
+      - name: Check out sdk-spec (fixtures + schemas)
+        uses: actions/checkout@v6
+        with:
+          repository: traffical/sdk-spec
+          ref: ${{ env.SDK_SPEC_REF }}
+          path: .sdk-spec
+
+      - name: Point tests at the sdk-spec checkout
+        run: echo "TRAFFICAL_SDK_SPEC_PATH=${GITHUB_WORKSPACE}/.sdk-spec" >> "$GITHUB_ENV"
 
       - uses: astral-sh/setup-uv@v8.2.0
         with:
@@ -43,6 +53,29 @@ jobs:
 
       - name: Format check
         run: uv run ruff format --check .
+
+  spec-pin-check:
+    # Stale-pin gate: fail when the sdk-spec pin is behind the latest published
+    # tag, so the conformance suite cannot silently lag the spec.
+    runs-on: ubuntu-latest
+    steps:
+      - name: Fail if SDK_SPEC_VERSION is behind the latest sdk-spec tag
+        run: |
+          set -euo pipefail
+          pinned="${SDK_SPEC_VERSION#v}"
+          latest="$(git ls-remote --tags --refs https://github.com/traffical/sdk-spec \
+            | sed -E 's#.*/tags/v?##' | grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n1 || true)"
+          if [ -z "$latest" ]; then
+            echo "No published sdk-spec tags found (pre-release); skipping stale-pin gate."
+            exit 0
+          fi
+          newest="$(printf '%s\n%s\n' "$pinned" "$latest" | sort -V | tail -n1)"
+          echo "pinned=$pinned latest=$latest"
+          if [ "$latest" != "$pinned" ] && [ "$newest" = "$latest" ]; then
+            echo "::error::sdk-spec pin $pinned is behind the latest published tag $latest. Bump SDK_SPEC_VERSION."
+            exit 1
+          fi
+          echo "sdk-spec pin is current."
 
   build:
     runs-on: ubuntu-latest

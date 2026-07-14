@@ -48,10 +48,10 @@ Requires Python 3.10+. The only runtime dependency is [httpx](https://www.python
 ## Quick start
 
 ```python
-from traffical import TrafficalClient, TrafficalOptions
+from traffical import TrafficalClient, TrafficalClientOptions
 
 client = TrafficalClient(
-    TrafficalOptions(
+    TrafficalClientOptions(
         api_key="sk_...",
         project_id="proj_...",
         env="production",
@@ -73,8 +73,9 @@ decision = client.decide({"userId": "user-abc"}, {"ui.primaryColor": "#000000"})
 variant = decision.assignments["ui.primaryColor"]
 client.track_exposure(decision)
 
-# Custom analytics events, attributed to the decision:
-client.track("checkout_completed", {"revenue": 49.0}, decision_id=decision.decision_id)
+# Custom analytics events, attributed to the decision. Numeric metrics go in
+# the value / values options (not properties):
+client.track("checkout_completed", value=49.0, decision_id=decision.decision_id)
 
 client.close()  # flushes pending events; also usable as a context manager
 ```
@@ -90,12 +91,12 @@ running loop.
 ```python
 import asyncio
 
-from traffical import AsyncTrafficalClient, TrafficalOptions
+from traffical import AsyncTrafficalClient, TrafficalClientOptions
 
 
 async def main() -> None:
     async with AsyncTrafficalClient(
-        TrafficalOptions(
+        TrafficalClientOptions(
             api_key="sk_...",
             project_id="proj_...",
             env="production",
@@ -116,7 +117,7 @@ Delegate resolution to the edge worker instead of evaluating a local bundle. Eac
 `decide()` performs a `POST /v1/resolve`:
 
 ```python
-options = TrafficalOptions(
+options = TrafficalClientOptions(
     api_key="sk_...",
     project_id="proj_...",
     env="production",
@@ -136,7 +137,7 @@ Pass an `assignment_logger` callable to route structured per-layer rows through 
 to keep assignment data entirely on your own infrastructure:
 
 ```python
-from traffical import AssignmentLogEntry, TrafficalClient, TrafficalOptions
+from traffical import AssignmentLogEntry, TrafficalClient, TrafficalClientOptions
 
 
 def log_assignment(entry: AssignmentLogEntry) -> None:
@@ -144,7 +145,7 @@ def log_assignment(entry: AssignmentLogEntry) -> None:
 
 
 client = TrafficalClient(
-    TrafficalOptions(
+    TrafficalClientOptions(
         api_key="sk_...",
         project_id="proj_...",
         env="production",
@@ -160,28 +161,38 @@ independent of `track_decisions`, decision deduplication, and `disable_cloud_eve
 deduplicated per `unit:policy:allocation:type` with a 1-hour TTL; set
 `deduplicate_assignment_logger=False` to receive every row.
 
+`AssignmentLogEntry.to_row()` maps the entry onto a flat, warehouse-friendly
+snake_case row. Two field names are deliberately renamed for the warehouse
+convention: the propensity is emitted as **`propensity`** (not `probability`),
+and the entry `id` as **`assignment_id`**. Off-policy training columns
+(`bucket`, `propensity`, `model_version`, `config_version`) are included, and
+any filtered context (`properties`) is spread to the top level as CUPED
+covariates.
+
 ## Options reference
 
-`TrafficalOptions` is a frozen dataclass; construct it with keyword arguments.
+`TrafficalClientOptions` is a frozen dataclass; construct it with keyword arguments.
 
 | Option | Default | Description |
 |--------|---------|-------------|
 | `api_key`, `project_id`, `env`, `org_id` | — | Required scoping + auth |
 | `base_url` | `https://sdk.traffical.io` | Control-plane base URL |
 | `evaluation_mode` | `"bundle"` | `"bundle"` (local) or `"server"` (`POST /v1/resolve`) |
-| `poll_interval` | `60.0` | Bundle refresh interval (seconds); `<= 0` fetches once, no background refresh |
-| `request_timeout` | `10.0` | HTTP timeout for config fetch + event delivery (seconds) |
-| `resolve_timeout` | `5.0` | HTTP timeout for server-mode resolve calls (seconds) |
+| `poll_interval_seconds` | `60.0` | Bundle refresh interval (seconds); `<= 0` fetches once, no background refresh |
+| `request_timeout_seconds` | `10.0` | HTTP timeout for config fetch + event delivery (seconds) |
+| `resolve_timeout_seconds` | `5.0` | HTTP timeout for server-mode resolve calls (seconds) |
 | `track_decisions` | `True` | Emit decision events on `decide()` |
-| `decision_dedup_ttl` | `3600.0` | Decision-event dedup window (seconds) |
+| `decision_dedup_ttl_seconds` | `3600.0` | Decision-event dedup window (seconds) |
+| `deduplicate_exposures` | `True` | Session-dedup exposures per unit/policy/allocation |
+| `exposure_session_ttl_seconds` | `1800.0` | Exposure session-dedup window (seconds; 30 min) |
 | `event_batch_size` | `10` | Auto-flush threshold |
-| `event_flush_interval` | `30.0` | Background flush interval (seconds) |
+| `event_flush_interval_seconds` | `30.0` | Background flush interval (seconds) |
 | `event_max_queue_size` | `1000` | Bounded event queue; overflow drops oldest |
 | `event_max_retries` | `3` | Delivery retries per batch |
 | `assignment_logger` | `None` | BYO warehouse logger, `(AssignmentLogEntry) -> None` |
 | `deduplicate_assignment_logger` | `True` | Dedup logger rows per unit/policy/allocation/type |
 | `disable_cloud_events` | `False` | Stop sending events to Traffical |
-| `initial_bundle` | `None` | Bootstrap/offline `ConfigBundle` (or raw `dict`) |
+| `local_config` | `None` | Bootstrap/offline `ConfigBundle` (or raw `dict`) |
 | `config_source` | `None` | Custom bundle source (`FileConfigSource`, `InlineConfigSource`, `CallableConfigSource`, or your own) |
 | `transport`, `async_transport` | `None` | httpx transport seams (e.g. `MockTransport` in tests) |
 
@@ -205,11 +216,20 @@ What you should know:
 ## Cross-language conformance
 
 The Python SDK shares the language-agnostic [Traffical SDK spec](https://github.com/traffical/sdk-spec)
-(v0.5.0) with the JS/TS and PHP SDKs: the same SHA-256 v2 (UTF-8 byte) assignment hashing, the same layered
+(0.7.0) with the JS/TS and PHP SDKs: the same SHA-256 v2 (UTF-8 byte) assignment hashing, the same layered
 resolution engine, and the same contextual-bandit scoring. Every release is gated on the spec's
-deterministic conformance vectors — all fixture suites (`basic`, `conditions`, `contextual`,
-`contextual_boundary`, `edge_policies`, `per_layer_unit_key`, `unicode`, plus the entity-weight and resolve
-vectors) — so a given unit buckets identically on every platform.
+deterministic conformance vectors — all resolution fixture suites (`basic`, `conditions`,
+`conditions_omitted`, `contextual`, `contextual_boundary`, `contextual_gamma_zero`,
+`contextual_high_floor`, `edge_policies`, `per_layer_unit_key`, `empty_unit_key`, `numeric_unit_key`,
+`unicode`, plus the entity-weight and resolve vectors) — so a given unit buckets identically on every
+platform.
+
+The 0.7.0 drift-remediation vectors lock the cross-SDK behavior decisions this SDK implements: empty layer
+`unitKey` overrides skip the layer (S1), numeric unit keys stringify via ECMAScript `Number::toString`
+(S2), strict condition typing with `.length` paths (S3), single-event exposure with session dedup (S4),
+omitted relational values never match (S5), the `safeGamma`/`effectiveFloor` softmax guards (S6), and
+`modelVersion = generatedAt ?? modelVersion` (S7). Emitted exposure/decision/track payloads are also
+validated against `events.schema.json` and the `events_conformance.json` vectors.
 
 ## Examples
 

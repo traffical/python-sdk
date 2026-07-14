@@ -49,7 +49,7 @@ async def main() -> None:
         print(f"decision {decision.decision_id}: {decision.assignments}")
 
         client.track_exposure(decision)
-        client.track("checkout_completed", {"revenue": 49.0}, decision_id=decision.decision_id)
+        client.track("checkout_completed", value=49.0, decision_id=decision.decision_id)
         await client.flush_events(timeout=2.0)
 
 
