@@ -118,6 +118,29 @@ class TestHTTPConfigSource:
         with http_source(handler) as source, pytest.raises(ConfigSourceError, match="payload"):
             source.fetch()
 
+    def test_suggested_refresh_ms_parsed_from_response(self, bundle_dict: dict[str, Any]) -> None:
+        payload = {**bundle_dict, "suggestedRefreshMs": 15000}
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, json=payload, headers={"ETag": '"v1"'})
+
+        with http_source(handler) as source:
+            result = source.fetch()
+
+        assert result.bundle is not None
+        assert result.suggested_refresh_ms == 15000.0
+
+    def test_missing_or_invalid_suggested_refresh_ms_is_none(
+        self, bundle_dict: dict[str, Any]
+    ) -> None:
+        for payload in (bundle_dict, {**bundle_dict, "suggestedRefreshMs": 0}):
+
+            def handler(request: httpx.Request, body: Any = payload) -> httpx.Response:
+                return httpx.Response(200, json=body)
+
+            with http_source(handler) as source:
+                assert source.fetch().suggested_refresh_ms is None
+
     def test_satisfies_config_source_protocol(self, bundle_dict: dict[str, Any]) -> None:
         def handler(request: httpx.Request) -> httpx.Response:
             return httpx.Response(200, json=bundle_dict)

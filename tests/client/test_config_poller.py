@@ -114,6 +114,29 @@ class TestPollOnce:
         assert poller.consecutive_failures == 0
         assert store.availability is DataAvailability.REFRESHED
 
+    def test_suggested_refresh_ms_overrides_interval(self, bundle: ConfigBundle) -> None:
+        store = BundleStore()
+        source = ScriptedSource(
+            [FetchResult(bundle=bundle, version='"v1"', suggested_refresh_ms=5000.0)]
+        )
+        poller = ConfigPoller(source, store, interval=60.0, jitter=0.0, rng=fixed_rng)
+
+        assert poller.poll_once() == pytest.approx(5.0)
+
+    def test_suggested_refresh_ms_is_sticky_across_polls(self, bundle: ConfigBundle) -> None:
+        store = BundleStore()
+        source = ScriptedSource(
+            [
+                FetchResult(bundle=bundle, version='"v1"', suggested_refresh_ms=5000.0),
+                FetchResult(bundle=None, version='"v1"', not_modified=True),
+            ]
+        )
+        poller = ConfigPoller(source, store, interval=60.0, jitter=0.0, rng=fixed_rng)
+
+        assert poller.poll_once() == pytest.approx(5.0)
+        # A later response without a hint keeps honoring the last suggested cadence.
+        assert poller.poll_once() == pytest.approx(5.0)
+
     def test_jitter_bounds(self, bundle: ConfigBundle) -> None:
         store = BundleStore()
         source = ScriptedSource([FetchResult(bundle=bundle)])
