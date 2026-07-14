@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "traffical"
-version = "0.1.0"
+version = "0.2.0"
 description = "Traffical Python SDK: deterministic experimentation and parameter resolution"
 readme = "README.md"
 license = "MIT"
@@ -29,8 +29,7 @@ classifiers = [
 
 [project.urls]
 Homepage = "https://traffical.io"
-Documentation = "https://docs.traffical.io/sdk/python"
-Repository = "https://github.com/traffical/traffical"
+Repository = "https://github.com/traffical/python-sdk"
 
 [dependency-groups]
 dev = [
@@ -38,6 +37,7 @@ dev = [
     "mypy>=1.14",
     "ruff>=0.8",
     "pytest-asyncio>=1.4.0",
+    "jsonschema>=4.26.0",
 ]
 
 [tool.hatch.build.targets.wheel]
@@ -46,6 +46,10 @@ packages = ["src/traffical"]
 [tool.mypy]
 strict = true
 files = ["src", "tests"]
+
+[[tool.mypy.overrides]]
+module = ["jsonschema", "jsonschema.*"]
+ignore_missing_imports = true
 
 [tool.ruff]
 line-length = 100
