@@ -181,22 +181,6 @@ def surviving_exposure_layers(
     return survivors
 
 
-def narrow_assignments(
-    assignments: Mapping[str, ParameterValue], layers: list[LayerMetadata]
-) -> dict[str, ParameterValue]:
-    """Restrict assignments to the parameters owned by the surviving layers (S4).
-
-    When no layer carries ownership info (e.g. server/edge-resolved decisions
-    reconstructed from the wire), the full assignment map is kept.
-    """
-    owned: set[str] = set()
-    for layer in layers:
-        owned.update(layer.assignment_keys)
-    if not owned:
-        return dict(assignments)
-    return {key: value for key, value in assignments.items() if key in owned}
-
-
 def build_exposure_event(
     decision: Decision,
     options: TrafficalClientOptions,
@@ -207,7 +191,9 @@ def build_exposure_event(
 
     ``layers`` is the pre-filtered set from :func:`surviving_exposure_layers`;
     when it is empty (all layers attributionOnly or already exposed) no event
-    is emitted. Assignments are narrowed to the surviving layers' parameters.
+    is emitted. Only ``layers[]`` is filtered: the event's ``assignments`` carry
+    the FULL decision assignment map unchanged (matching the canonical 0.7.0
+    shape / Node reference), NOT narrowed to the surviving layers' parameters.
     """
     unit_key = decision.metadata.unit_key_value
     if not unit_key or not layers:
@@ -221,7 +207,7 @@ def build_exposure_event(
         "env": options.env,
         "unitKey": unit_key,
         "timestamp": timestamp,
-        "assignments": narrow_assignments(decision.assignments, layers),
+        "assignments": dict(decision.assignments),
         "layers": [layer_to_wire(layer) for layer in layers],
         "sdkName": SDK_NAME,
         "sdkVersion": SDK_VERSION,

@@ -445,9 +445,10 @@ class LayerMetadata:
     for contextual matches: the training timestamp of the model used
     (``generatedAt ?? modelVersion``, S7 — no ``stateVersion`` fallback).
     ``attribution_only`` marks layers resolved for attribution without any
-    requested parameters (skipped by track_exposure). ``assignment_keys`` are
-    the requested parameter keys this layer owns; track_exposure narrows the
-    emitted event's ``assignments`` to the union across surviving layers (S4).
+    requested parameters (skipped by track_exposure). The exposure event's
+    ``layers[]`` is filtered to newly-exposed, non-attributionOnly layers, but
+    its ``assignments`` carry the FULL decision assignment map unchanged (S4 —
+    canonical 0.7.0 shape), so no per-layer parameter ownership is tracked here.
     """
 
     layer_id: str
@@ -462,7 +463,6 @@ class LayerMetadata:
     probability: float | None = None
     model_version: str | None = None
     attribution_only: bool = False
-    assignment_keys: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)

@@ -208,7 +208,6 @@ def _resolve_internal(
     for layer in bundle.layers:
         layer_params = params_by_layer.get(layer.id) or []
         has_params = bool(layer_params)
-        assignment_keys = tuple(param.key for param in layer_params)
 
         if layer.unit_key_invalid:
             # S1: an empty/whitespace-only unitKey override is invalid. Skip the
@@ -219,7 +218,6 @@ def _resolve_internal(
                     layer_id=layer.id,
                     bucket=-1,
                     attribution_only=not has_params,
-                    assignment_keys=assignment_keys,
                 )
             )
             continue
@@ -242,7 +240,6 @@ def _resolve_internal(
                     unit_key=layer_unit_key,
                     unit_key_value="" if layer_unit_key is not None else None,
                     attribution_only=not has_params,
-                    assignment_keys=assignment_keys,
                 )
             )
             continue
@@ -338,7 +335,6 @@ def _resolve_internal(
                 probability=matched_probability,
                 model_version=matched_model_version,
                 attribution_only=not has_params,
-                assignment_keys=assignment_keys,
             )
         )
 

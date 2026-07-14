@@ -271,7 +271,8 @@ def test_exposure_excludes_attribution_only_but_decision_keeps_it(
     exposure_layers = {layer["layerId"]: layer for layer in exposure["layers"]}
     assert set(exposure_layers) == {"layer_ui"}
     assert "attributionOnly" not in exposure_layers["layer_ui"]
-    # Assignments narrow to the surviving layer's parameter (S4).
+    # The exposure event carries the full decision assignment map (S4); here the
+    # decision only requested ui.primaryColor, so that is the whole map.
     assert set(exposure["assignments"]) == {"ui.primaryColor"}
 
     decision_event = recorder.events_of_type("decision")[0]

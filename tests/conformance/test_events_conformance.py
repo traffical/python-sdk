@@ -139,16 +139,7 @@ def test_emitted_payloads_validate_against_schema(
 # --- 3. exposure_shape.json canonical S4 shape ------------------------------
 
 
-# exposure_shape.json does not encode param -> layer ownership; declare it so
-# the assignment-narrowing half of S4 is exercised against the fixture.
-_LAYER_OWNERSHIP: dict[str, str] = {
-    "ui.heroVariant": "layer_hero",
-    "checkout.buttonColor": "layer_checkout",
-}
-
-
-def _layer_from_fixture(raw: dict[str, Any], assignments: dict[str, Any]) -> LayerMetadata:
-    owned = tuple(key for key, layer_id in _LAYER_OWNERSHIP.items() if layer_id == raw["layerId"])
+def _layer_from_fixture(raw: dict[str, Any]) -> LayerMetadata:
     return LayerMetadata(
         layer_id=raw["layerId"],
         bucket=raw["bucket"],
@@ -159,13 +150,12 @@ def _layer_from_fixture(raw: dict[str, Any], assignments: dict[str, Any]) -> Lay
         probability=raw.get("probability"),
         model_version=raw.get("modelVersion"),
         attribution_only=bool(raw.get("attributionOnly", False)),
-        assignment_keys=tuple(key for key in owned if key in assignments),
     )
 
 
 def _decision_from_fixture(case: dict[str, Any]) -> Decision:
     assignments = dict(case["assignments"])
-    layers = tuple(_layer_from_fixture(raw, assignments) for raw in case["resolvedLayers"])
+    layers = tuple(_layer_from_fixture(raw) for raw in case["resolvedLayers"])
     return Decision(
         decision_id="dec_shape",
         assignments=assignments,
@@ -217,6 +207,7 @@ def test_exposure_shape(case: dict[str, Any], events_validator: Draft7Validator)
     emitted_layer_ids = [layer["layerId"] for layer in event["layers"]]
     assert emitted_layer_ids == [layer["layerId"] for layer in expected["layers"]]
     assert event["unitKey"] == expected["unitKey"]
-    # Assignments narrow to the surviving layers' parameters (S4).
-    assert set(event["assignments"]) == set(expected["assignments"])
+    # Only layers[] is filtered; assignments carry the FULL decision map
+    # unchanged (S4 — canonical 0.7.0 shape), never narrowed to survivors.
+    assert event["assignments"] == expected["assignments"]
     assert events_validator.is_valid(event), f"{case['name']}: emitted event not schema-valid"
