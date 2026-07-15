@@ -37,7 +37,11 @@ jobs:
           python-version: ${{ matrix.python-version }}
 
       - name: Install dependencies
-        run: uv sync --locked
+        # --frozen (not --locked): install exactly the locked dependency
+        # versions without asserting uv.lock matches pyproject. release-please
+        # bumps the project version in pyproject.toml but not in uv.lock, so
+        # --locked would fail on every release PR over the project's own version.
+        run: uv sync --frozen
 
       - name: Tests (unit + sdk-spec conformance)
         run: uv run pytest
