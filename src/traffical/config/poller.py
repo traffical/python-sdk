@@ -17,7 +17,7 @@ import weakref
 from collections.abc import Callable
 
 from traffical.config.readiness import BundleSink, DataAvailability
-from traffical.config.source import ConfigSource
+from traffical.config.source import ConfigSource, FetchResult
 
 DEFAULT_INTERVAL_SECONDS = 60.0
 DEFAULT_JITTER_RATIO = 0.1
@@ -80,6 +80,33 @@ class _PollerCore:
         self.backoff_multiplier = backoff_multiplier
         self.rng: Callable[[], float] = rng if rng is not None else random.random
         self.consecutive_failures = 0
+        self.suggested_interval: float | None = None
+
+    def record_result(self, result: FetchResult) -> None:
+        """Applies a successful fetch to the store and captures any refresh hint."""
+        self.consecutive_failures = 0
+        if result.suggested_refresh_ms is not None:
+            # The server asked us to poll on its cadence, in place of the
+            # default interval; sticky until a later response changes it.
+            self.suggested_interval = result.suggested_refresh_ms / 1000.0
+        if result.not_modified:
+            self.store.mark_refreshed()
+        elif result.bundle is not None:
+            self.store.set_bundle(result.bundle, DataAvailability.REFRESHED)
+
+    def next_delay(self) -> float:
+        """Jittered delay until the next poll, honoring any server refresh hint."""
+        interval = self.suggested_interval if self.suggested_interval is not None else self.interval
+        return _jittered_interval(interval, self.jitter, self.rng)
+
+    def backoff_delay(self) -> float:
+        """Backoff delay after a failed fetch (does not use the server hint)."""
+        return _backoff_delay(
+            self.backoff_initial,
+            self.backoff_multiplier,
+            self.backoff_max,
+            self.consecutive_failures,
+        )
 
     def poll_once(self) -> float:
         """Performs one fetch and returns the delay until the next poll."""
@@ -87,18 +114,9 @@ class _PollerCore:
             result = self.source.fetch()
         except Exception:
             self.consecutive_failures += 1
-            return _backoff_delay(
-                self.backoff_initial,
-                self.backoff_multiplier,
-                self.backoff_max,
-                self.consecutive_failures,
-            )
-        self.consecutive_failures = 0
-        if result.not_modified:
-            self.store.mark_refreshed()
-        elif result.bundle is not None:
-            self.store.set_bundle(result.bundle, DataAvailability.REFRESHED)
-        return _jittered_interval(self.interval, self.jitter, self.rng)
+            return self.backoff_delay()
+        self.record_result(result)
+        return self.next_delay()
 
 
 class ConfigPoller:
@@ -261,18 +279,9 @@ class AsyncConfigPoller:
             result = await asyncio.to_thread(self._core.source.fetch)
         except Exception:
             self._core.consecutive_failures += 1
-            return _backoff_delay(
-                self._core.backoff_initial,
-                self._core.backoff_multiplier,
-                self._core.backoff_max,
-                self._core.consecutive_failures,
-            )
-        self._core.consecutive_failures = 0
-        if result.not_modified:
-            self._core.store.mark_refreshed()
-        elif result.bundle is not None:
-            self._core.store.set_bundle(result.bundle, DataAvailability.REFRESHED)
-        return _jittered_interval(self._core.interval, self._core.jitter, self._core.rng)
+            return self._core.backoff_delay()
+        self._core.record_result(result)
+        return self._core.next_delay()
 
     async def _run(self) -> None:
         while True:

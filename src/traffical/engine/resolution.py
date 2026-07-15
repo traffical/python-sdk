@@ -206,7 +206,21 @@ def _resolve_internal(
     matched_policies: list[Policy] = []
 
     for layer in bundle.layers:
-        has_params = bool(params_by_layer.get(layer.id))
+        layer_params = params_by_layer.get(layer.id) or []
+        has_params = bool(layer_params)
+
+        if layer.unit_key_invalid:
+            # S1: an empty/whitespace-only unitKey override is invalid. Skip the
+            # layer with bucket -1 and NO unitKey/unitKeyValue metadata; never
+            # fall back to the project-level hashing.unitKey for this layer.
+            layers.append(
+                LayerMetadata(
+                    layer_id=layer.id,
+                    bucket=-1,
+                    attribution_only=not has_params,
+                )
+            )
+            continue
 
         layer_unit_key = layer.unit_key
         if layer_unit_key is not None:
@@ -216,6 +230,9 @@ def _resolve_internal(
             layer_unit_value = project_unit_key_value
 
         if not layer_unit_value:
+            # A valid override naming a field absent from context (or a missing
+            # project unit key) also skips the layer, for the missing-value
+            # reason (distinct from the S1 invalid-override case above).
             layers.append(
                 LayerMetadata(
                     layer_id=layer.id,
@@ -252,12 +269,10 @@ def _resolve_internal(
                     matched_policy = policy
                     matched_allocation = ctx_resolution.allocation
                     matched_probability = _valid_probability(ctx_resolution.probability)
-                    # Model timestamp of the coefficients used: prefer the bundle
-                    # model's generatedAt, fall back to the policy stateVersion
-                    # (bumped whenever the contextual model is retrained).
-                    matched_model_version = (
-                        policy.contextual_model.model_version or policy.state_version
-                    )
+                    # S7: model timestamp of the coefficients used is
+                    # generatedAt ?? modelVersion. No fallback to the policy's
+                    # stateVersion — if both are absent the field is omitted.
+                    matched_model_version = policy.contextual_model.model_version
                     matched_policies.append(policy)
                     if has_params:
                         _apply_overrides(assignments, ctx_resolution.allocation.overrides)

@@ -32,11 +32,25 @@ class FetchResult:
     ``not_modified`` means the caller's current bundle is still fresh
     (HTTP 304 or an unchanged source); ``bundle`` is ``None`` in that case.
     ``version`` carries the source's freshness token (ETag, mtime, ...).
+    ``suggested_refresh_ms`` is the server's requested poll interval (from the
+    config response's ``suggestedRefreshMs``, when present and positive); the
+    poller uses it in place of its default interval.
     """
 
     bundle: ConfigBundle | None
     version: str | None = None
     not_modified: bool = False
+    suggested_refresh_ms: float | None = None
+
+
+def _parse_suggested_refresh_ms(data: Any) -> float | None:
+    """Reads a positive ``suggestedRefreshMs`` from a config response, else None."""
+    if not isinstance(data, Mapping):
+        return None
+    raw = data.get("suggestedRefreshMs")
+    if isinstance(raw, bool) or not isinstance(raw, int | float):
+        return None
+    return float(raw) if raw > 0 else None
 
 
 @runtime_checkable
@@ -52,6 +66,12 @@ def coerce_bundle(value: ConfigBundle | Mapping[str, Any]) -> ConfigBundle:
     try:
         return ConfigBundle.from_dict(value)
     except (KeyError, TypeError, ValueError) as exc:
+        # S8 (malformed-bundle DISCARD): a payload that parses as JSON but is
+        # semantically malformed (missing required keys, bucketCount < 1,
+        # missing/empty hashing.unitKey — see HashingConfig.from_dict) is
+        # treated as a fetch failure. Raising here means the poller's error
+        # path runs: it backs off and does NOT call set_bundle(), so the
+        # last-good cached bundle is kept rather than replaced with garbage.
         raise ConfigSourceError(f"invalid config bundle payload: {exc}") from exc
 
 
@@ -111,7 +131,11 @@ class HTTPConfigSource:
         bundle = coerce_bundle(data)
 
         self._etag = response.headers.get("ETag")
-        return FetchResult(bundle=bundle, version=self._etag)
+        return FetchResult(
+            bundle=bundle,
+            version=self._etag,
+            suggested_refresh_ms=_parse_suggested_refresh_ms(data),
+        )
 
     def close(self) -> None:
         if self._owns_client:

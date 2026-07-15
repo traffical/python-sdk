@@ -775,12 +775,14 @@ class TestPropensity:
         decision = _decide(bundle, {"userId": "user-1"}, {"ui.color": "#FFFFFF"})
         assert decision.metadata.layers[0].model_version == "2026-07-01T00:00:00.000Z"
 
-    def test_contextual_model_version_falls_back_to_policy_state_version(self) -> None:
+    def test_contextual_model_version_never_falls_back_to_state_version(self) -> None:
+        # S7: when generatedAt and modelVersion are both absent, modelVersion is
+        # OMITTED (None). There is NO fallback to the policy's stateVersion.
         bundle = _contextual_bundle(state_version="2026-05-01T00:00:00.000Z")
         decision = _decide(bundle, {"userId": "user-1"}, {"ui.color": "#FFFFFF"})
         layer = decision.metadata.layers[0]
         assert layer.policy_id == "policy_ctx"
-        assert layer.model_version == "2026-05-01T00:00:00.000Z"
+        assert layer.model_version is None
 
     def test_per_entity_bundle_mode_logs_weight_actually_used(self) -> None:
         entity_state = {

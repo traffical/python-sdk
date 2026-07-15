@@ -9,7 +9,7 @@ from typing import Any
 import httpx
 import pytest
 
-from traffical import AssignmentLogEntry, Decision, TrafficalClient, TrafficalOptions
+from traffical import AssignmentLogEntry, Decision, TrafficalClient, TrafficalClientOptions
 
 CONTEXT = {"userId": "user-abc"}
 DEFAULTS: dict[str, Any] = {
@@ -68,7 +68,7 @@ class EdgeRecorder:
         return httpx.Response(404)
 
 
-def make_options(recorder: EdgeRecorder, **overrides: Any) -> TrafficalOptions:
+def make_options(recorder: EdgeRecorder, **overrides: Any) -> TrafficalClientOptions:
     transport = httpx.MockTransport(recorder.handler)
     base: dict[str, Any] = {
         "api_key": "sk_test",
@@ -76,11 +76,11 @@ def make_options(recorder: EdgeRecorder, **overrides: Any) -> TrafficalOptions:
         "env": "production",
         "org_id": "org_test",
         "transport": transport,
-        "event_flush_interval": 60.0,
-        "event_batch_size": 100,
+        "flush_interval_seconds": 60.0,
+        "batch_size": 100,
     }
     base.update(overrides)
-    return TrafficalOptions(**base)
+    return TrafficalClientOptions(**base)
 
 
 @pytest.fixture
@@ -165,9 +165,10 @@ def test_track_with_attribution_from_cached_decision(basic_bundle: dict[str, Any
         decision = client.decide(CONTEXT, DEFAULTS)
         client.track(
             "purchase",
-            {"value": 9.99, "orderId": "ord_1"},
+            {"orderId": "ord_1"},
             decision_id=decision.decision_id,
             unit_key="user-abc",
+            value=9.99,
         )
         assert client.flush_events(timeout=5.0)
 
@@ -176,6 +177,7 @@ def test_track_with_attribution_from_cached_decision(basic_bundle: dict[str, Any
     track = tracks[0]
     assert track["event"] == "purchase"
     assert track["value"] == 9.99
+    assert track["properties"] == {"orderId": "ord_1"}
     assert track["unitKey"] == "user-abc"
     assert track["decisionId"] == decision.decision_id
     assert track["id"].startswith("trk_")
@@ -202,8 +204,8 @@ def test_initial_bundle_offline_with_assignment_logger(basic_bundle: dict[str, A
     recorder = EdgeRecorder(None, config_status=500)
     options = make_options(
         recorder,
-        initial_bundle=basic_bundle,
-        poll_interval=0,
+        local_config=basic_bundle,
+        refresh_interval_seconds=0,
         disable_cloud_events=True,
         track_decisions=False,
         assignment_logger=captured.append,
@@ -252,7 +254,11 @@ def test_assignment_logger_dedup_can_be_disabled(basic_bundle: dict[str, Any]) -
     assert [entry.type for entry in captured] == ["decision", "decision"]
 
 
-def test_events_carry_attribution_only_layers_with_flag(basic_bundle: dict[str, Any]) -> None:
+def test_exposure_excludes_attribution_only_but_decision_keeps_it(
+    basic_bundle: dict[str, Any],
+) -> None:
+    # S4: the exposure event carries only newly-exposed, non-attributionOnly
+    # layers; the decision event still records every resolved layer.
     recorder = EdgeRecorder(basic_bundle)
     ui_defaults: dict[str, Any] = {"ui.primaryColor": "#FFFFFF"}
     with TrafficalClient(make_options(recorder)) as client:
@@ -263,12 +269,15 @@ def test_events_carry_attribution_only_layers_with_flag(basic_bundle: dict[str, 
 
     exposure = recorder.events_of_type("exposure")[0]
     exposure_layers = {layer["layerId"]: layer for layer in exposure["layers"]}
-    assert set(exposure_layers) == {"layer_ui", "layer_pricing"}
+    assert set(exposure_layers) == {"layer_ui"}
     assert "attributionOnly" not in exposure_layers["layer_ui"]
-    assert exposure_layers["layer_pricing"]["attributionOnly"] is True
+    # The exposure event carries the full decision assignment map (S4); here the
+    # decision only requested ui.primaryColor, so that is the whole map.
+    assert set(exposure["assignments"]) == {"ui.primaryColor"}
 
     decision_event = recorder.events_of_type("decision")[0]
     decision_layers = {layer["layerId"]: layer for layer in decision_event["layers"]}
+    assert set(decision_layers) == {"layer_ui", "layer_pricing"}
     assert "attributionOnly" not in decision_layers["layer_ui"]
     assert decision_layers["layer_pricing"]["attributionOnly"] is True
 
@@ -442,14 +451,71 @@ def test_close_is_idempotent(basic_bundle: dict[str, Any]) -> None:
 
 def test_invalid_options_raise() -> None:
     with pytest.raises(ValueError):
-        TrafficalOptions(api_key="", project_id="p", env="e", org_id="o")
+        TrafficalClientOptions(api_key="", project_id="p", env="e", org_id="o")
     with pytest.raises(ValueError):
-        TrafficalOptions(api_key="k", project_id="p", env="e")
+        TrafficalClientOptions(api_key="k", project_id="p", env="e")
     with pytest.raises(ValueError):
-        TrafficalOptions(
+        TrafficalClientOptions(
             api_key="k",
             project_id="p",
             env="e",
             org_id="o",
             evaluation_mode="edge",  # type: ignore[arg-type]
         )
+
+
+def test_exposure_session_dedup_suppresses_repeat(basic_bundle: dict[str, Any]) -> None:
+    # S4: exposure dedup is on by default; re-exposing the same decision emits
+    # nothing the second time (all layers already seen this session).
+    recorder = EdgeRecorder(basic_bundle)
+    ui_defaults: dict[str, Any] = {"ui.primaryColor": "#FFFFFF"}
+    with TrafficalClient(make_options(recorder)) as client:
+        assert client.wait_for_ready(timeout=5.0)
+        decision = client.decide(CONTEXT, ui_defaults)
+        client.track_exposure(decision)
+        client.track_exposure(decision)
+        assert client.flush_events(timeout=5.0)
+
+    exposures = recorder.events_of_type("exposure")
+    assert len(exposures) == 1
+    assert {layer["layerId"] for layer in exposures[0]["layers"]} == {"layer_ui"}
+
+
+def test_deduplicate_exposures_false_emits_every_call(basic_bundle: dict[str, Any]) -> None:
+    recorder = EdgeRecorder(basic_bundle)
+    ui_defaults: dict[str, Any] = {"ui.primaryColor": "#FFFFFF"}
+    with TrafficalClient(make_options(recorder, deduplicate_exposures=False)) as client:
+        assert client.wait_for_ready(timeout=5.0)
+        decision = client.decide(CONTEXT, ui_defaults)
+        client.track_exposure(decision)
+        client.track_exposure(decision)
+        assert client.flush_events(timeout=5.0)
+
+    assert len(recorder.events_of_type("exposure")) == 2
+
+
+def test_track_carries_values_timestamp_and_identity(basic_bundle: dict[str, Any]) -> None:
+    recorder = EdgeRecorder(basic_bundle)
+    with TrafficalClient(make_options(recorder)) as client:
+        assert client.wait_for_ready(timeout=5.0)
+        client.track(
+            "checkout",
+            {"orderId": "ord_9"},
+            unit_key="user-abc",
+            value=42.0,
+            values={"revenue": 42.0, "items": 3, "flag": True},  # bool dropped
+            event_timestamp="2024-06-01T00:00:00.000Z",
+            user_id="usr_1",
+            anonymous_id="anon_1",
+            session_id="sess_1",
+        )
+        assert client.flush_events(timeout=5.0)
+
+    track = recorder.events_of_type("track")[0]
+    assert track["value"] == 42.0
+    assert track["values"] == {"revenue": 42.0, "items": 3}
+    assert track["eventTimestamp"] == "2024-06-01T00:00:00.000Z"
+    assert track["userId"] == "usr_1"
+    assert track["anonymousId"] == "anon_1"
+    assert track["sessionId"] == "sess_1"
+    assert track["properties"] == {"orderId": "ord_9"}

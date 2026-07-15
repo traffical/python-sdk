@@ -15,7 +15,7 @@ import asyncio
 import os
 from pathlib import Path
 
-from traffical import AsyncTrafficalClient, TrafficalOptions
+from traffical import AsyncTrafficalClient, TrafficalClientOptions
 from traffical.config import FileConfigSource
 
 
@@ -26,7 +26,7 @@ def bundle_path() -> Path:
 
 
 async def main() -> None:
-    options = TrafficalOptions(
+    options = TrafficalClientOptions(
         api_key="sk_example",
         project_id="proj_test",
         env="production",
@@ -49,7 +49,7 @@ async def main() -> None:
         print(f"decision {decision.decision_id}: {decision.assignments}")
 
         client.track_exposure(decision)
-        client.track("checkout_completed", {"revenue": 49.0}, decision_id=decision.decision_id)
+        client.track("checkout_completed", value=49.0, decision_id=decision.decision_id)
         await client.flush_events(timeout=2.0)
 
 

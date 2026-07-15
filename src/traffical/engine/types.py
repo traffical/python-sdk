@@ -47,9 +47,21 @@ class HashingConfig:
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> HashingConfig:
+        # S8 (malformed-bundle DISCARD): a bundle whose hashing config is
+        # semantically unusable must be rejected at ingest, not silently
+        # accepted and served. ``bucketCount`` must be a real int >= 1 (bool is
+        # not an int here) and ``unitKey`` must be a present, non-empty string.
+        # Callers wrap the resulting ValueError into a fetch failure so the
+        # last-good cached bundle is kept instead of being replaced.
+        unit_key = data.get("unitKey")
+        if not isinstance(unit_key, str) or not unit_key.strip():
+            raise ValueError("hashing.unitKey must be a non-empty string")
+        bucket_count = data.get("bucketCount")
+        if isinstance(bucket_count, bool) or not isinstance(bucket_count, int) or bucket_count < 1:
+            raise ValueError(f"hashing.bucketCount must be an int >= 1, got {bucket_count!r}")
         return cls(
-            unit_key=data["unitKey"],
-            bucket_count=data["bucketCount"],
+            unit_key=unit_key,
+            bucket_count=bucket_count,
             algorithm=data.get("algorithm") or "sha256-v2",
         )
 
@@ -149,10 +161,9 @@ class ContextualModel:
     """Contextual bandit model for SDK-side scoring (linear_contextual policies).
 
     ``model_version`` is the training timestamp of the coefficients
-    (trainingSummary.generatedAt); the wire bundle carries it as
-    ``generatedAt`` (``modelVersion`` accepted as an alias spelling). When
-    both are absent, the resolution engine falls back to the policy's
-    ``stateVersion`` for exposure logging.
+    (S7): ``generatedAt ?? modelVersion``. When both are absent it stays
+    ``None`` and the exposure/decision event OMITS ``modelVersion`` entirely
+    — there is NO fallback to the policy's ``stateVersion`` (spec 0.7.0).
     """
 
     gamma: float
@@ -334,18 +345,38 @@ class Policy:
 
 @dataclass(frozen=True)
 class Layer:
-    """Layer: a partition of parameters in which at most one policy applies per unit."""
+    """Layer: a partition of parameters in which at most one policy applies per unit.
+
+    ``unit_key`` is an optional per-layer override naming a different context
+    field to bucket on (multi-entity randomization). ``unit_key_invalid`` is
+    set (S1) when the wire carried an empty/whitespace-only override string:
+    that override is rejected at parse time — the layer is skipped at
+    resolution (bucket -1, no fallback to the project unit key) rather than
+    crashing or rejecting the whole bundle.
+    """
 
     id: str
     policies: tuple[Policy, ...]
     unit_key: str | None = None
+    unit_key_invalid: bool = False
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> Layer:
+        raw_unit_key = data.get("unitKey")
+        unit_key = raw_unit_key
+        unit_key_invalid = False
+        if isinstance(raw_unit_key, str) and raw_unit_key.strip() == "":
+            # S1: an empty or whitespace-only override is invalid. Reject it at
+            # parse (degrade, don't throw): drop it to None + flag so the layer
+            # is skipped, never bucketed on the project key nor on a context
+            # field literally named "" / "   ".
+            unit_key = None
+            unit_key_invalid = True
         return cls(
             id=data["id"],
             policies=tuple(Policy.from_dict(p) for p in data.get("policies") or []),
-            unit_key=data.get("unitKey"),
+            unit_key=unit_key,
+            unit_key_invalid=unit_key_invalid,
         )
 
 
@@ -411,10 +442,13 @@ class LayerMetadata:
     policies, bucket-range share for other adaptive policies, the weight
     actually used for bundle-mode per-entity policies; None for static
     policies and edge-mode per-entity results). ``model_version`` is set only
-    for contextual matches: the training timestamp of the model used (the
-    bundle model's ``generatedAt``, falling back to the policy's
-    ``stateVersion``). ``attribution_only`` marks layers resolved for
-    attribution without any requested parameters (skipped by track_exposure).
+    for contextual matches: the training timestamp of the model used
+    (``generatedAt ?? modelVersion``, S7 — no ``stateVersion`` fallback).
+    ``attribution_only`` marks layers resolved for attribution without any
+    requested parameters (skipped by track_exposure). The exposure event's
+    ``layers[]`` is filtered to newly-exposed, non-attributionOnly layers, but
+    its ``assignments`` carry the FULL decision assignment map unchanged (S4 —
+    canonical 0.7.0 shape), so no per-layer parameter ownership is tracked here.
     """
 
     layer_id: str

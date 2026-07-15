@@ -13,7 +13,7 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
-from traffical import TrafficalClient, TrafficalOptions
+from traffical import TrafficalClient, TrafficalClientOptions
 from traffical.config import FileConfigSource
 
 
@@ -24,7 +24,7 @@ def bundle_path() -> Path:
 
 
 def main() -> None:
-    options = TrafficalOptions(
+    options = TrafficalClientOptions(
         api_key="sk_example",
         project_id="proj_test",
         env="production",
@@ -47,7 +47,7 @@ def main() -> None:
         print(f"decision {decision.decision_id}: {decision.assignments}")
 
         client.track_exposure(decision)
-        client.track("checkout_completed", {"revenue": 49.0}, decision_id=decision.decision_id)
+        client.track("checkout_completed", value=49.0, decision_id=decision.decision_id)
         client.flush_events(timeout=2.0)
 
 

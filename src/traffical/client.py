@@ -36,11 +36,12 @@ from traffical.events.assignments import AssignmentLogEmitter
 from traffical.events.dedup import (
     DecisionDeduplicator,
     decision_dedup_key,
+    exposure_dedup_key,
     hash_assignments,
 )
 from traffical.events.logger import EventPipeline
 from traffical.events.queue import Event
-from traffical.options import SDK_NAME, SDK_VERSION, TrafficalOptions
+from traffical.options import SDK_NAME, SDK_VERSION, TrafficalClientOptions
 
 logger = logging.getLogger("traffical")
 
@@ -143,7 +144,7 @@ def resolve_request_body(
     return body
 
 
-def resolve_headers(options: TrafficalOptions) -> dict[str, str]:
+def resolve_headers(options: TrafficalClientOptions) -> dict[str, str]:
     return {
         "Content-Type": "application/json",
         "Authorization": f"Bearer {options.api_key}",
@@ -153,11 +154,49 @@ def resolve_headers(options: TrafficalOptions) -> dict[str, str]:
     }
 
 
-def build_exposure_event(
-    decision: Decision, options: TrafficalOptions, timestamp: str
-) -> Event | None:
+def surviving_exposure_layers(
+    decision: Decision, dedup: DecisionDeduplicator | None
+) -> list[LayerMetadata]:
+    """Newly-exposed, non-attributionOnly layers for an exposure event (S4).
+
+    Filters out attributionOnly layers and skipped layers (bucket < 0, e.g. an
+    S1 invalid override or a missing unit key — "record no exposure"). When
+    ``dedup`` is provided, also drops matched-variant layers already exposed for
+    this unit in the current session and marks the survivors seen.
+    """
     unit_key = decision.metadata.unit_key_value
-    if not unit_key:
+    survivors: list[LayerMetadata] = []
+    for layer in decision.metadata.layers:
+        if layer.attribution_only:
+            continue
+        if layer.bucket < 0:
+            # Skipped layer (S1 invalid override / missing unit key): record no
+            # exposure for it.
+            continue
+        if dedup is not None and layer.policy_id and layer.allocation_name:
+            key = exposure_dedup_key(unit_key, layer.policy_id, layer.allocation_name)
+            if not dedup.check_and_mark(key):
+                continue
+        survivors.append(layer)
+    return survivors
+
+
+def build_exposure_event(
+    decision: Decision,
+    options: TrafficalClientOptions,
+    timestamp: str,
+    layers: list[LayerMetadata],
+) -> Event | None:
+    """One exposure event carrying only the surviving layers (S4); None if empty.
+
+    ``layers`` is the pre-filtered set from :func:`surviving_exposure_layers`;
+    when it is empty (all layers attributionOnly or already exposed) no event
+    is emitted. Only ``layers[]`` is filtered: the event's ``assignments`` carry
+    the FULL decision assignment map unchanged (matching the canonical 0.7.0
+    shape / Node reference), NOT narrowed to the surviving layers' parameters.
+    """
+    unit_key = decision.metadata.unit_key_value
+    if not unit_key or not layers:
         return None
     event: Event = {
         "type": "exposure",
@@ -168,8 +207,8 @@ def build_exposure_event(
         "env": options.env,
         "unitKey": unit_key,
         "timestamp": timestamp,
-        "assignments": decision.assignments,
-        "layers": [layer_to_wire(layer) for layer in decision.metadata.layers],
+        "assignments": dict(decision.assignments),
+        "layers": [layer_to_wire(layer) for layer in layers],
         "sdkName": SDK_NAME,
         "sdkVersion": SDK_VERSION,
     }
@@ -182,7 +221,7 @@ def build_exposure_event(
 
 def build_decision_event(
     decision: Decision,
-    options: TrafficalOptions,
+    options: TrafficalClientOptions,
     requested_parameters: list[str],
     latency_ms: int,
 ) -> Event | None:
@@ -211,21 +250,37 @@ def build_decision_event(
     return event
 
 
+def _numeric(value: Any) -> float | int | None:
+    """A JSON number (int/float, excluding bool), else None."""
+    if isinstance(value, bool):
+        return None
+    return value if isinstance(value, (int, float)) else None
+
+
+def _numeric_map(values: Mapping[str, Any] | None) -> dict[str, float | int] | None:
+    """Keep only numeric entries of a values map; None when nothing numeric remains."""
+    if not values:
+        return None
+    cleaned = {key: num for key, raw in values.items() if (num := _numeric(raw)) is not None}
+    return cleaned or None
+
+
 def build_track_event(
     event_name: str,
-    options: TrafficalOptions,
+    options: TrafficalClientOptions,
     timestamp: str,
     properties: Mapping[str, Any] | None,
     decision_id: str | None,
     unit_key: str | None,
     attribution: list[dict[str, str]] | None,
+    *,
+    value: float | None = None,
+    values: Mapping[str, float] | None = None,
+    event_timestamp: str | None = None,
+    user_id: str | None = None,
+    anonymous_id: str | None = None,
+    session_id: str | None = None,
 ) -> Event:
-    raw_value = properties.get("value") if properties else None
-    value = (
-        raw_value
-        if isinstance(raw_value, (int, float)) and not isinstance(raw_value, bool)
-        else None
-    )
     event: Event = {
         "type": "track",
         "id": new_track_event_id(),
@@ -238,14 +293,26 @@ def build_track_event(
         "sdkName": SDK_NAME,
         "sdkVersion": SDK_VERSION,
     }
-    if value is not None:
-        event["value"] = value
+    numeric_value = _numeric(value)
+    if numeric_value is not None:
+        event["value"] = numeric_value
+    numeric_values = _numeric_map(values)
+    if numeric_values is not None:
+        event["values"] = numeric_values
     if properties is not None:
         event["properties"] = dict(properties)
     if decision_id is not None:
         event["decisionId"] = decision_id
     if attribution:
         event["attribution"] = attribution
+    if event_timestamp is not None:
+        event["eventTimestamp"] = event_timestamp
+    if user_id is not None:
+        event["userId"] = user_id
+    if anonymous_id is not None:
+        event["anonymousId"] = anonymous_id
+    if session_id is not None:
+        event["sessionId"] = session_id
     return event
 
 
@@ -289,12 +356,12 @@ class DecisionCache:
 class TrafficalClient:
     """Synchronous Traffical SDK client (bundle or server evaluation mode)."""
 
-    def __init__(self, options: TrafficalOptions) -> None:
+    def __init__(self, options: TrafficalClientOptions) -> None:
         self._options = options
         self._closed = False
 
         initial: ConfigBundle | None = (
-            coerce_bundle(options.initial_bundle) if options.initial_bundle is not None else None
+            coerce_bundle(options.local_config) if options.local_config is not None else None
         )
         self._store = BundleStore(initial=initial)
 
@@ -312,16 +379,18 @@ class TrafficalClient:
                     env=options.env,
                     api_key=options.api_key,
                     base_url=options.base_url,
-                    timeout=options.request_timeout,
+                    timeout=options.config_timeout_seconds,
                     transport=options.transport,
                 )
                 self._owns_source = True
             self._source = source
             interval = (
-                options.poll_interval if options.poll_interval > 0 else DEFAULT_INTERVAL_SECONDS
+                options.refresh_interval_seconds
+                if options.refresh_interval_seconds > 0
+                else DEFAULT_INTERVAL_SECONDS
             )
             self._poller = ConfigPoller(source, self._store, interval=interval)
-            if options.poll_interval > 0:
+            if options.refresh_interval_seconds > 0:
                 self._poller.start()
             else:
                 self._oneshot_thread = threading.Thread(
@@ -332,21 +401,26 @@ class TrafficalClient:
                 self._oneshot_thread.start()
         else:
             self._resolve_client = httpx.Client(
-                timeout=options.resolve_timeout, transport=options.transport
+                timeout=options.resolve_timeout_seconds, transport=options.transport
             )
 
         self._pipeline = EventPipeline(
             base_url=options.base_url,
             api_key=options.api_key,
-            batch_size=options.event_batch_size,
-            flush_interval=options.event_flush_interval,
-            max_queue_size=options.event_max_queue_size,
+            batch_size=options.batch_size,
+            flush_interval=options.flush_interval_seconds,
+            max_queue_size=options.max_event_queue_size,
             max_retries=options.event_max_retries,
-            request_timeout=options.request_timeout,
+            request_timeout=options.events_timeout_seconds,
             transport=options.transport,
             disable_cloud_events=options.disable_cloud_events,
         )
-        self._decision_dedup = DecisionDeduplicator(ttl_seconds=options.decision_dedup_ttl)
+        self._decision_dedup = DecisionDeduplicator(ttl_seconds=options.decision_dedup_ttl_seconds)
+        self._exposure_dedup = (
+            DecisionDeduplicator(ttl_seconds=options.exposure_session_ttl_seconds)
+            if options.deduplicate_exposures
+            else None
+        )
         self._decision_cache = DecisionCache()
         self._assignments = AssignmentLogEmitter(
             options.assignment_logger,
@@ -358,11 +432,13 @@ class TrafficalClient:
             sdk_version=SDK_VERSION,
         )
         register_fork_aware(self._decision_dedup)
+        if self._exposure_dedup is not None:
+            register_fork_aware(self._exposure_dedup)
         register_fork_aware(self._decision_cache)
         register_fork_aware(self._assignments)
 
     @property
-    def options(self) -> TrafficalOptions:
+    def options(self) -> TrafficalClientOptions:
         return self._options
 
     @property
@@ -427,10 +503,16 @@ class TrafficalClient:
         return decision
 
     def track_exposure(self, decision: Decision) -> None:
-        """Emits an exposure event for a previously made decision (fail-open)."""
+        """Emits at most one exposure event for a decision (S4; fail-open).
+
+        The event carries only newly-exposed, non-attributionOnly layers;
+        session-deduped layers are suppressed and no event is emitted when
+        nothing survives filtering.
+        """
         try:
             self._assignments.emit(decision, "exposure")
-            event = build_exposure_event(decision, self._options, utc_now_iso())
+            layers = surviving_exposure_layers(decision, self._exposure_dedup)
+            event = build_exposure_event(decision, self._options, utc_now_iso(), layers)
             if event is not None:
                 self._pipeline.emit(event)
         except Exception:
@@ -443,8 +525,19 @@ class TrafficalClient:
         *,
         decision_id: str | None = None,
         unit_key: str | None = None,
+        value: float | None = None,
+        values: Mapping[str, float] | None = None,
+        event_timestamp: str | None = None,
+        user_id: str | None = None,
+        anonymous_id: str | None = None,
+        session_id: str | None = None,
     ) -> None:
-        """Tracks a user event, auto-attributing from a cached decision (fail-open)."""
+        """Tracks a user event, auto-attributing from a cached decision (fail-open).
+
+        ``value``/``values`` carry primary and multi-objective numeric metrics;
+        ``event_timestamp`` records the original time for delayed events;
+        ``user_id``/``anonymous_id``/``session_id`` are optional identity fields.
+        """
         try:
             event = build_track_event(
                 event_name,
@@ -454,6 +547,12 @@ class TrafficalClient:
                 decision_id,
                 unit_key,
                 self._decision_cache.attribution(decision_id),
+                value=value,
+                values=values,
+                event_timestamp=event_timestamp,
+                user_id=user_id,
+                anonymous_id=anonymous_id,
+                session_id=session_id,
             )
             self._pipeline.emit(event)
         except Exception:
@@ -474,9 +573,9 @@ class TrafficalClient:
         self._closed = True
         try:
             if self._poller is not None:
-                self._poller.stop(timeout=self._options.request_timeout)
+                self._poller.stop(timeout=self._options.config_timeout_seconds)
             if self._oneshot_thread is not None:
-                self._oneshot_thread.join(timeout=self._options.request_timeout)
+                self._oneshot_thread.join(timeout=self._options.config_timeout_seconds)
                 self._oneshot_thread = None
             if self._owns_source and isinstance(self._source, HTTPConfigSource):
                 self._source.close()

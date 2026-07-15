@@ -186,15 +186,18 @@ class TestNumericComparisons:
     def test_null_context(self) -> None:
         assert not evaluate_condition(cond("n", "gte", 0), {"n": None})
 
-    def test_numeric_string_value_coerces(self) -> None:
-        assert evaluate_condition(cond("n", "gt", "100"), {"n": 150})
+    def test_string_threshold_never_matches(self) -> None:
+        # S3 strict typing: a string threshold is NOT coerced to a number.
+        assert not evaluate_condition(cond("n", "gt", "100"), {"n": 150})
         assert not evaluate_condition(cond("n", "gt", "100"), {"n": 50})
 
-    def test_null_value_coerces_to_zero(self) -> None:
-        assert evaluate_condition(Condition(field="n", op="gt", value=None), {"n": 5})
+    def test_omitted_value_never_matches(self) -> None:
+        # S5: an omitted `value` (parsed as None) never matches — no coercion to 0.
+        assert not evaluate_condition(Condition(field="n", op="gt", value=None), {"n": 5})
         assert not evaluate_condition(Condition(field="n", op="gt", value=None), {"n": -5})
+        assert not evaluate_condition(Condition(field="n", op="gte", value=None), {"n": 0})
 
-    def test_non_numeric_string_value_is_nan(self) -> None:
+    def test_non_numeric_string_value_never_matches(self) -> None:
         assert not evaluate_condition(cond("n", "gt", "abc"), {"n": 150})
         assert not evaluate_condition(cond("n", "lt", "abc"), {"n": 150})
 
