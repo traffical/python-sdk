@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "traffical"
-version = "0.2.0"
+version = "0.3.0"
 description = "Traffical Python SDK: deterministic experimentation and parameter resolution"
 readme = "README.md"
 license = "MIT"
