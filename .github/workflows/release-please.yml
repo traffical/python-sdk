@@ -13,7 +13,27 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: googleapis/release-please-action@v5
+        id: release
         with:
           # Optional RELEASE_PLEASE_TOKEN (a PAT) makes CI run on the release PR;
           # the default GITHUB_TOKEN cannot trigger downstream workflows.
           token: ${{ secrets.RELEASE_PLEASE_TOKEN || secrets.GITHUB_TOKEN }}
+
+      # Publish to PyPI in THIS run when release-please cuts a release. Doing it
+      # inline (rather than a separate `release`-triggered workflow) avoids
+      # GitHub's anti-recursion rule: a release created with GITHUB_TOKEN cannot
+      # trigger a downstream `release:` workflow, so publish.yml would never fire
+      # for an automated release.
+      - uses: actions/checkout@v6
+        if: ${{ steps.release.outputs.release_created }}
+      - uses: astral-sh/setup-uv@v8.2.0
+        if: ${{ steps.release.outputs.release_created }}
+      - name: Build wheel and sdist
+        if: ${{ steps.release.outputs.release_created }}
+        run: uv build
+      - name: Publish to PyPI
+        if: ${{ steps.release.outputs.release_created }}
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          password: ${{ secrets.PYPI_API_TOKEN }}
+          skip-existing: true
