@@ -9,11 +9,8 @@ env:
   # The published npm pin the SDK conforms to. The stale-pin gate below fails
   # CI when a newer sdk-spec tag exists, so this must be bumped in lockstep.
   SDK_SPEC_VERSION: "0.7.0"
-  # TODO(release): sdk-spec 0.7.0 is not tagged/published yet, so CI consumes the
-  # drift-remediation branch to get the 0.7.0 fixtures + schemas. Once v0.7.0 is
-  # tagged, set SDK_SPEC_REF to "v0.7.0" (or restore the npm pack of
-  # @traffical/sdk-spec@${SDK_SPEC_VERSION}).
-  SDK_SPEC_REF: "drift-remediation-2026-07"
+  # CI checks out this published sdk-spec tag for the fixtures + schemas.
+  SDK_SPEC_REF: "v0.7.0"
 
 jobs:
   test:
