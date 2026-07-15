@@ -19,7 +19,7 @@ from traffical.events.flusher import (
 from traffical.events.queue import DEFAULT_MAX_QUEUE_SIZE
 
 SDK_NAME = "python"
-SDK_VERSION = "0.2.0"  # x-release-please-version
+SDK_VERSION = "0.3.0"  # x-release-please-version
 
 DEFAULT_REFRESH_INTERVAL_SECONDS = 60.0
 DEFAULT_CONFIG_TIMEOUT_SECONDS = 10.0
