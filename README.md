@@ -178,16 +178,17 @@ covariates.
 | `api_key`, `project_id`, `env`, `org_id` | — | Required scoping + auth |
 | `base_url` | `https://sdk.traffical.io` | Control-plane base URL |
 | `evaluation_mode` | `"bundle"` | `"bundle"` (local) or `"server"` (`POST /v1/resolve`) |
-| `poll_interval_seconds` | `60.0` | Bundle refresh interval (seconds); `<= 0` fetches once, no background refresh |
-| `request_timeout_seconds` | `10.0` | HTTP timeout for config fetch + event delivery (seconds) |
+| `refresh_interval_seconds` | `60.0` | Bundle refresh interval (seconds); `<= 0` fetches once, no background refresh |
+| `config_timeout_seconds` | `10.0` | HTTP timeout for config-bundle fetch (seconds) |
+| `events_timeout_seconds` | `10.0` | HTTP timeout for event delivery (seconds) |
 | `resolve_timeout_seconds` | `5.0` | HTTP timeout for server-mode resolve calls (seconds) |
 | `track_decisions` | `True` | Emit decision events on `decide()` |
 | `decision_dedup_ttl_seconds` | `3600.0` | Decision-event dedup window (seconds) |
 | `deduplicate_exposures` | `True` | Session-dedup exposures per unit/policy/allocation |
 | `exposure_session_ttl_seconds` | `1800.0` | Exposure session-dedup window (seconds; 30 min) |
-| `event_batch_size` | `10` | Auto-flush threshold |
-| `event_flush_interval_seconds` | `30.0` | Background flush interval (seconds) |
-| `event_max_queue_size` | `1000` | Bounded event queue; overflow drops oldest |
+| `batch_size` | `10` | Auto-flush threshold |
+| `flush_interval_seconds` | `30.0` | Background flush interval (seconds) |
+| `max_event_queue_size` | `1000` | Bounded event queue; overflow drops oldest |
 | `event_max_retries` | `3` | Delivery retries per batch |
 | `assignment_logger` | `None` | BYO warehouse logger, `(AssignmentLogEntry) -> None` |
 | `deduplicate_assignment_logger` | `True` | Dedup logger rows per unit/policy/allocation/type |

@@ -103,8 +103,8 @@ def _options(recorder: _Recorder) -> TrafficalClientOptions:
         env="production",
         org_id="org_test",
         transport=httpx.MockTransport(recorder.handler),
-        event_flush_interval_seconds=60.0,
-        event_batch_size=100,
+        flush_interval_seconds=60.0,
+        batch_size=100,
     )
 
 

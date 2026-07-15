@@ -21,8 +21,9 @@ from traffical.events.queue import DEFAULT_MAX_QUEUE_SIZE
 SDK_NAME = "python"
 SDK_VERSION = "0.2.0"  # x-release-please-version
 
-DEFAULT_POLL_INTERVAL_SECONDS = 60.0
-DEFAULT_REQUEST_TIMEOUT_SECONDS = 10.0
+DEFAULT_REFRESH_INTERVAL_SECONDS = 60.0
+DEFAULT_CONFIG_TIMEOUT_SECONDS = 10.0
+DEFAULT_EVENTS_TIMEOUT_SECONDS = 10.0
 DEFAULT_RESOLVE_TIMEOUT_SECONDS = 5.0
 DEFAULT_DECISION_DEDUP_TTL_SECONDS = 3600.0
 DEFAULT_EXPOSURE_SESSION_TTL_SECONDS = 1800.0  # 30-minute session window (spec S4)
@@ -36,7 +37,7 @@ class TrafficalClientOptions:
 
     ``evaluation_mode="bundle"`` fetches the config bundle and resolves
     locally; ``"server"`` delegates each evaluation to POST /v1/resolve.
-    ``poll_interval_seconds <= 0`` disables background refresh (a single
+    ``refresh_interval_seconds <= 0`` disables background refresh (a single
     initial fetch is still attempted). ``transport``/``async_transport`` are
     test seams for httpx (e.g. MockTransport).
 
@@ -52,16 +53,17 @@ class TrafficalClientOptions:
     org_id: str = ""
     base_url: str = DEFAULT_BASE_URL
     evaluation_mode: EvaluationMode = "bundle"
-    poll_interval_seconds: float = DEFAULT_POLL_INTERVAL_SECONDS
-    request_timeout_seconds: float = DEFAULT_REQUEST_TIMEOUT_SECONDS
+    refresh_interval_seconds: float = DEFAULT_REFRESH_INTERVAL_SECONDS
+    config_timeout_seconds: float = DEFAULT_CONFIG_TIMEOUT_SECONDS
+    events_timeout_seconds: float = DEFAULT_EVENTS_TIMEOUT_SECONDS
     resolve_timeout_seconds: float = DEFAULT_RESOLVE_TIMEOUT_SECONDS
     track_decisions: bool = True
     decision_dedup_ttl_seconds: float = DEFAULT_DECISION_DEDUP_TTL_SECONDS
     deduplicate_exposures: bool = True
     exposure_session_ttl_seconds: float = DEFAULT_EXPOSURE_SESSION_TTL_SECONDS
-    event_batch_size: int = DEFAULT_BATCH_SIZE
-    event_flush_interval_seconds: float = DEFAULT_FLUSH_INTERVAL
-    event_max_queue_size: int = DEFAULT_MAX_QUEUE_SIZE
+    batch_size: int = DEFAULT_BATCH_SIZE
+    flush_interval_seconds: float = DEFAULT_FLUSH_INTERVAL
+    max_event_queue_size: int = DEFAULT_MAX_QUEUE_SIZE
     event_max_retries: int = DEFAULT_MAX_RETRIES
     assignment_logger: AssignmentLogger | None = None
     deduplicate_assignment_logger: bool = True

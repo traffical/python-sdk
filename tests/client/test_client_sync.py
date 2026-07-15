@@ -76,8 +76,8 @@ def make_options(recorder: EdgeRecorder, **overrides: Any) -> TrafficalClientOpt
         "env": "production",
         "org_id": "org_test",
         "transport": transport,
-        "event_flush_interval_seconds": 60.0,
-        "event_batch_size": 100,
+        "flush_interval_seconds": 60.0,
+        "batch_size": 100,
     }
     base.update(overrides)
     return TrafficalClientOptions(**base)
@@ -205,7 +205,7 @@ def test_initial_bundle_offline_with_assignment_logger(basic_bundle: dict[str, A
     options = make_options(
         recorder,
         local_config=basic_bundle,
-        poll_interval_seconds=0,
+        refresh_interval_seconds=0,
         disable_cloud_events=True,
         track_decisions=False,
         assignment_logger=captured.append,

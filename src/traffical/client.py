@@ -379,18 +379,18 @@ class TrafficalClient:
                     env=options.env,
                     api_key=options.api_key,
                     base_url=options.base_url,
-                    timeout=options.request_timeout_seconds,
+                    timeout=options.config_timeout_seconds,
                     transport=options.transport,
                 )
                 self._owns_source = True
             self._source = source
             interval = (
-                options.poll_interval_seconds
-                if options.poll_interval_seconds > 0
+                options.refresh_interval_seconds
+                if options.refresh_interval_seconds > 0
                 else DEFAULT_INTERVAL_SECONDS
             )
             self._poller = ConfigPoller(source, self._store, interval=interval)
-            if options.poll_interval_seconds > 0:
+            if options.refresh_interval_seconds > 0:
                 self._poller.start()
             else:
                 self._oneshot_thread = threading.Thread(
@@ -407,11 +407,11 @@ class TrafficalClient:
         self._pipeline = EventPipeline(
             base_url=options.base_url,
             api_key=options.api_key,
-            batch_size=options.event_batch_size,
-            flush_interval=options.event_flush_interval_seconds,
-            max_queue_size=options.event_max_queue_size,
+            batch_size=options.batch_size,
+            flush_interval=options.flush_interval_seconds,
+            max_queue_size=options.max_event_queue_size,
             max_retries=options.event_max_retries,
-            request_timeout=options.request_timeout_seconds,
+            request_timeout=options.events_timeout_seconds,
             transport=options.transport,
             disable_cloud_events=options.disable_cloud_events,
         )
@@ -573,9 +573,9 @@ class TrafficalClient:
         self._closed = True
         try:
             if self._poller is not None:
-                self._poller.stop(timeout=self._options.request_timeout_seconds)
+                self._poller.stop(timeout=self._options.config_timeout_seconds)
             if self._oneshot_thread is not None:
-                self._oneshot_thread.join(timeout=self._options.request_timeout_seconds)
+                self._oneshot_thread.join(timeout=self._options.config_timeout_seconds)
                 self._oneshot_thread = None
             if self._owns_source and isinstance(self._source, HTTPConfigSource):
                 self._source.close()

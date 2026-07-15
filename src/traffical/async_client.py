@@ -77,14 +77,14 @@ class AsyncTrafficalClient:
                     env=options.env,
                     api_key=options.api_key,
                     base_url=options.base_url,
-                    timeout=options.request_timeout_seconds,
+                    timeout=options.config_timeout_seconds,
                     transport=options.transport,
                 )
                 self._owns_source = True
             self._source = source
             interval = (
-                options.poll_interval_seconds
-                if options.poll_interval_seconds > 0
+                options.refresh_interval_seconds
+                if options.refresh_interval_seconds > 0
                 else DEFAULT_INTERVAL_SECONDS
             )
             self._poller = AsyncConfigPoller(source, self._store, interval=interval)
@@ -96,11 +96,11 @@ class AsyncTrafficalClient:
         self._pipeline = AsyncEventPipeline(
             base_url=options.base_url,
             api_key=options.api_key,
-            batch_size=options.event_batch_size,
-            flush_interval=options.event_flush_interval_seconds,
-            max_queue_size=options.event_max_queue_size,
+            batch_size=options.batch_size,
+            flush_interval=options.flush_interval_seconds,
+            max_queue_size=options.max_event_queue_size,
             max_retries=options.event_max_retries,
-            request_timeout=options.request_timeout_seconds,
+            request_timeout=options.events_timeout_seconds,
             transport=options.async_transport,
             disable_cloud_events=options.disable_cloud_events,
         )
@@ -134,7 +134,7 @@ class AsyncTrafficalClient:
         if self._closed or self._poller is None:
             return
         self._started = True
-        if self._options.poll_interval_seconds > 0:
+        if self._options.refresh_interval_seconds > 0:
             self._poller.start()
         elif self._oneshot_task is None:
             self._oneshot_task = asyncio.get_running_loop().create_task(self._poller.poll_once())
