@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.1](https://github.com/traffical/python-sdk/compare/v0.3.0...v0.3.1) (2026-07-27)
+
+
+### Bug Fixes
+
+* **engine:** resolve contextual coefficients by allocation key, not display name ([e3b32d6](https://github.com/traffical/python-sdk/commit/e3b32d6607a6e008a9d21c93706bda9619041c88))
+
 ## [0.3.0](https://github.com/traffical/python-sdk/compare/v0.2.0...v0.3.0) (2026-07-15)
 
 
