@@ -50,6 +50,7 @@ SUITES = (
     "expected_contextual_boundary",
     "expected_contextual_gamma_zero",
     "expected_contextual_high_floor",
+    "expected_contextual_key_differs",
 )
 
 
@@ -200,6 +201,31 @@ def _run_case(
         assert case["expectedAllocation"] in names, (
             f"{label}: expected allocation {case['expectedAllocation']} not in {names}"
         )
+
+    # Allocation identity: `key` is the identifier, `name` is display-only.
+    # Per-policy expectations, for bundles that resolve more than one policy
+    # per decision. `allocationKey` pins the warehouse join column; the
+    # propensity pins the whole distribution, so a uniform fallback fails even
+    # on a seed where it happens to select the same arm.
+    for policy_id, expected_policy in case.get("expectedPolicies", {}).items():
+        layer = next(
+            (lyr for lyr in decision.metadata.layers if lyr.policy_id == policy_id), None
+        )
+        assert layer is not None, f"{label}: no resolved layer for policy {policy_id}"
+        assert layer.allocation_name == expected_policy["allocationName"], (
+            f"{label}: allocation for {policy_id}: "
+            f"{layer.allocation_name!r} != {expected_policy['allocationName']!r}"
+        )
+        if "allocationKey" in expected_policy:
+            assert layer.allocation_key == expected_policy["allocationKey"], (
+                f"{label}: allocationKey for {policy_id}: "
+                f"{layer.allocation_key!r} != {expected_policy['allocationKey']!r}"
+            )
+        if "probabilities" in expected_policy and "selectedIndex" in expected_policy:
+            expected_prob = expected_policy["probabilities"][expected_policy["selectedIndex"]]
+            assert layer.probability == pytest.approx(expected_prob, abs=1e-6), (
+                f"{label}: propensity for {policy_id}: {layer.probability} != {expected_prob}"
+            )
 
     scoring = case.get("expectedScoring")
     if scoring is not None and "selectedIndex" in scoring and "probabilities" in scoring:
