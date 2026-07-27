@@ -208,9 +208,7 @@ def _run_case(
     # propensity pins the whole distribution, so a uniform fallback fails even
     # on a seed where it happens to select the same arm.
     for policy_id, expected_policy in case.get("expectedPolicies", {}).items():
-        layer = next(
-            (lyr for lyr in decision.metadata.layers if lyr.policy_id == policy_id), None
-        )
+        layer = next((lyr for lyr in decision.metadata.layers if lyr.policy_id == policy_id), None)
         assert layer is not None, f"{label}: no resolved layer for policy {policy_id}"
         assert layer.allocation_name == expected_policy["allocationName"], (
             f"{label}: allocation for {policy_id}: "
