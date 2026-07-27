@@ -103,10 +103,19 @@ def apply_probability_floor(probs: Sequence[float], floor: float) -> list[float]
 def compute_contextual_scores(
     model: ContextualModel, allocations: Sequence[Allocation], context: Context
 ) -> list[float]:
-    """Raw score per allocation, using model.default_allocation_score when untrained."""
+    """Raw score per allocation, using model.default_allocation_score when untrained.
+
+    Coefficients are keyed by allocation ``key`` -- the stable identifier -- with
+    ``name`` as the fallback for bundles produced before ``key`` existed. Keying by
+    ``name`` alone is the silent-failure mode this indirection exists to prevent: the
+    lookup misses for every allocation whose display name differs from its key
+    ("Treatment A" vs "treatment-a"), those arms score ``default_allocation_score``,
+    and the trained model degrades to a uniform softmax with nothing raised anywhere.
+    Locked by the sdk-spec ``bundle_contextual_key_differs`` vector.
+    """
     scores: list[float] = []
     for alloc in allocations:
-        coefficients = model.coefficients.get(alloc.name)
+        coefficients = model.coefficients.get(alloc.key or alloc.name)
         if coefficients is None:
             scores.append(float(model.default_allocation_score))
         else:
