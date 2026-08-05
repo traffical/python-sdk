@@ -52,7 +52,7 @@ from traffical import TrafficalClient, TrafficalClientOptions
 
 client = TrafficalClient(
     TrafficalClientOptions(
-        api_key="sk_...",
+        api_key="traffical_sk_…",
         project_id="proj_...",
         env="production",
         org_id="org_...",
@@ -97,7 +97,7 @@ from traffical import AsyncTrafficalClient, TrafficalClientOptions
 async def main() -> None:
     async with AsyncTrafficalClient(
         TrafficalClientOptions(
-            api_key="sk_...",
+            api_key="traffical_sk_…",
             project_id="proj_...",
             env="production",
             org_id="org_...",
@@ -118,7 +118,7 @@ Delegate resolution to the edge worker instead of evaluating a local bundle. Eac
 
 ```python
 options = TrafficalClientOptions(
-    api_key="sk_...",
+    api_key="traffical_sk_…",
     project_id="proj_...",
     env="production",
     org_id="org_...",
@@ -146,7 +146,7 @@ def log_assignment(entry: AssignmentLogEntry) -> None:
 
 client = TrafficalClient(
     TrafficalClientOptions(
-        api_key="sk_...",
+        api_key="traffical_sk_…",
         project_id="proj_...",
         env="production",
         org_id="org_...",
