@@ -161,7 +161,7 @@ def surviving_exposure_layers(
 
     Filters out attributionOnly layers and skipped layers (bucket < 0, e.g. an
     S1 invalid override or a missing unit key — "record no exposure"). When
-    ``dedup`` is provided, also drops matched-variant layers already exposed for
+    ``dedup`` is provided, also drops matched-allocation layers already exposed for
     this unit in the current session and marks the survivors seen.
     """
     unit_key = decision.metadata.unit_key_value

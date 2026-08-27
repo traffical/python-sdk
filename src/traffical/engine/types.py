@@ -188,7 +188,7 @@ class ContextualModel:
 
 @dataclass(frozen=True)
 class Allocation:
-    """Variant: bucket range [start, end] inclusive mapped to parameter overrides."""
+    """Allocation: bucket range [start, end] inclusive mapped to parameter overrides."""
 
     name: str
     bucket_range: tuple[int, int]
@@ -254,7 +254,7 @@ class EntityConfig:
 
 @dataclass(frozen=True)
 class EligibleBucketRange:
-    """Bucket eligibility window [start, end] inclusive for non-overlapping experiments."""
+    """Bucket eligibility window [start, end] inclusive for non-overlapping policies."""
 
     start: int
     end: int

@@ -1,11 +1,11 @@
 # Traffical Python SDK
 
-[Traffical](https://traffical.io) is one control plane for experiments, feature flags, and adaptive
+[Traffical](https://traffical.io) is one control plane for experimentation, feature flags, and adaptive
 optimization. Instead of hard-coding decisions, you expose **typed parameters** — numbers, strings, booleans,
 and JSON, not just on/off toggles — and control behavior across web, mobile, push, and backend from a single
 place. Parameters are resolved **locally in the SDK** (sub-millisecond, no network round trips at runtime), and
 metrics are computed **warehouse-native**, against data you own. Start with a feature flag, graduate it to an
-A/B test, and let adaptive optimization shift traffic to the winning variant — all on the same parameter,
+A/B test, and let adaptive optimization shift traffic to the winning allocation — all on the same parameter,
 without a deploy.
 
 This package is the **official Python SDK** (Python 3.10+) for Traffical, with first-class sync and asyncio
@@ -16,7 +16,7 @@ clients.
 - **Local, in-process evaluation** — resolve a cached config bundle with no per-decision network call.
 - **Typed parameters with safe defaults** — bool / string / number / JSON, each with a caller-provided
   fallback; every public call is fail-open (your defaults always win on errors).
-- **Layered experiments & targeting** — Google-style layered isolation, condition/attribute segmentation, and
+- **Layered experimentation & targeting** — Google-style layered isolation, condition/attribute segmentation, and
   progressive (percentage) rollouts.
 - **Adaptive optimization** — contextual-bandit scoring evaluated client-side.
 - **BYO warehouse-native assignment logging** — route structured assignment rows through your own pipeline
@@ -70,7 +70,7 @@ color = params["ui.primaryColor"]
 # decide() returns a Decision (assignments + metadata). Call track_exposure()
 # when the user actually sees the treatment.
 decision = client.decide({"userId": "user-abc"}, {"ui.primaryColor": "#000000"})
-variant = decision.assignments["ui.primaryColor"]
+resolved_color = decision.assignments["ui.primaryColor"]
 client.track_exposure(decision)
 
 # Custom analytics events, attributed to the decision. Numeric metrics go in

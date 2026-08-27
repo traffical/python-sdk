@@ -109,7 +109,7 @@ def compute_contextual_scores(
     ``name`` as the fallback for bundles produced before ``key`` existed. Keying by
     ``name`` alone is the silent-failure mode this indirection exists to prevent: the
     lookup misses for every allocation whose display name differs from its key
-    ("Treatment A" vs "treatment-a"), those arms score ``default_allocation_score``,
+    ("Treatment A" vs "treatment-a"), those allocations score ``default_allocation_score``,
     and the trained model degrades to a uniform softmax with nothing raised anywhere.
     Locked by the sdk-spec ``bundle_contextual_key_differs`` vector.
     """
