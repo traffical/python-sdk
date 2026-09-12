@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.3.2](https://github.com/traffical/python-sdk/compare/v0.3.1...v0.3.2) (2026-09-12)
+
+
+### Bug Fixes
+
+* flat-key-first condition field lookup (spec conformance) ([5a42292](https://github.com/traffical/python-sdk/commit/5a42292e8899dea29c5dc5331804e0c9576468e4))
+
+
+### Documentation
+
+* terminology v3 alignment (allocation, assignment/decision/exposure events) ([e03ee9b](https://github.com/traffical/python-sdk/commit/e03ee9b1bf11ce69b5323af6a3f08c2d114249de))
+* use the real Traffical key format in README examples ([6230000](https://github.com/traffical/python-sdk/commit/6230000a092e77b9ba33a627fc09746de7b4c144))
+
 ## [0.3.1](https://github.com/traffical/python-sdk/compare/v0.3.0...v0.3.1) (2026-07-27)
 
 
