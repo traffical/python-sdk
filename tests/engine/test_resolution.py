@@ -382,7 +382,7 @@ class TestDecide:
             ],
         }
         bundle = ConfigBundle.from_dict(data)
-        defaults = {"ui.color": "#FFFFFF"}
+        defaults: dict[str, ParameterValue] = {"ui.color": "#FFFFFF"}
 
         nested = _decide(bundle, {"userId": "u", "user": {"device_type": "tablet"}}, defaults)
         assert nested.metadata.filtered_context == {"user.device_type": "tablet"}
