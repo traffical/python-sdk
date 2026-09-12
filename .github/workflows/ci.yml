@@ -8,9 +8,9 @@ on:
 env:
   # The published npm pin the SDK conforms to. The stale-pin gate below fails
   # CI when a newer sdk-spec tag exists, so this must be bumped in lockstep.
-  SDK_SPEC_VERSION: "0.8.0"
+  SDK_SPEC_VERSION: "0.9.0"
   # CI checks out this published sdk-spec tag for the fixtures + schemas.
-  SDK_SPEC_REF: "v0.8.0"
+  SDK_SPEC_REF: "v0.9.0"
 
 jobs:
   test:
