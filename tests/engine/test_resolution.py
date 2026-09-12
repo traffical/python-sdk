@@ -343,6 +343,60 @@ class TestDecide:
         decision = _decide(bundle, context, {"ui.color": "#FFFFFF"})
         assert decision.metadata.filtered_context == {"plan": "pro"}
 
+    def test_filtered_context_dotted_allowed_field_flat_first_then_nested(self) -> None:
+        data: dict[str, Any] = {
+            "version": "v",
+            "orgId": "o",
+            "projectId": "p",
+            "env": "production",
+            "hashing": {"unitKey": "userId", "bucketCount": 1000},
+            "parameters": [
+                {
+                    "key": "ui.color",
+                    "type": "string",
+                    "default": "#000000",
+                    "layerId": "layer_ui",
+                    "namespace": "ui",
+                }
+            ],
+            "layers": [
+                {
+                    "id": "layer_ui",
+                    "policies": [
+                        {
+                            "id": "policy_ui",
+                            "state": "running",
+                            "kind": "static",
+                            "contextLogging": {"allowedFields": ["user.device_type"]},
+                            "allocations": [
+                                {
+                                    "name": "blue",
+                                    "bucketRange": [0, 999],
+                                    "overrides": {"ui.color": "#0000FF"},
+                                }
+                            ],
+                            "conditions": [],
+                        }
+                    ],
+                }
+            ],
+        }
+        bundle = ConfigBundle.from_dict(data)
+        defaults = {"ui.color": "#FFFFFF"}
+
+        nested = _decide(bundle, {"userId": "u", "user": {"device_type": "tablet"}}, defaults)
+        assert nested.metadata.filtered_context == {"user.device_type": "tablet"}
+
+        both = _decide(
+            bundle,
+            {"userId": "u", "user.device_type": "phone", "user": {"device_type": "tablet"}},
+            defaults,
+        )
+        assert both.metadata.filtered_context == {"user.device_type": "phone"}
+
+        none = _decide(bundle, {"userId": "u"}, defaults)
+        assert none.metadata.filtered_context is None
+
     def test_filtered_context_none_without_context_logging(self) -> None:
         decision = _decide(_bundle(), {"userId": "user-abc", "plan": "pro"}, DEFAULTS)
         assert decision.metadata.filtered_context is None

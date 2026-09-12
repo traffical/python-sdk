@@ -21,7 +21,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 
-from traffical.engine.conditions import evaluate_conditions
+from traffical.engine.conditions import UNDEFINED, evaluate_conditions, lookup_field
 from traffical.engine.contextual import resolve_contextual_policy
 from traffical.engine.hashing import compute_bucket, is_in_bucket_range
 from traffical.engine.strings import js_string
@@ -356,7 +356,14 @@ def _filter_context(context: Context, policies: tuple[Policy, ...]) -> dict[str,
     if not allowed_fields:
         return None
 
-    filtered = {field: context[field] for field in allowed_fields if field in context}
+    # Same lookup as condition evaluation (flat key first, then dot path), so a
+    # dotted allowed field such as "user.device_type" captures the nested value
+    # when the context nests and the literal key when it is flat.
+    filtered: dict[str, Any] = {}
+    for field in allowed_fields:
+        value = lookup_field(context, field)
+        if value is not UNDEFINED:
+            filtered[field] = value
     return filtered if filtered else None
 
 

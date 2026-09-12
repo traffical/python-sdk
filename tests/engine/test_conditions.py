@@ -10,9 +10,11 @@ from typing import Any
 import pytest
 
 from traffical.engine.conditions import (
+    UNDEFINED,
     evaluate_condition,
     evaluate_conditions,
     get_nested_value,
+    lookup_field,
 )
 from traffical.engine.types import Condition
 
@@ -265,6 +267,55 @@ class TestExists:
     def test_nested_path(self) -> None:
         assert evaluate_condition(cond("user.plan", "exists"), {"user": {"plan": "pro"}})
         assert not evaluate_condition(cond("user.plan", "exists"), {"user": {}})
+
+
+class TestFlatKeyFirstLookup:
+    """Spec "Field lookup": literal flat key first, then dot-path traversal."""
+
+    def test_flat_dotted_key_resolves_without_traversal(self) -> None:
+        assert get_nested_value({"url.pathname": "/pricing"}, "url.pathname") == "/pricing"
+
+    def test_nested_still_resolves_when_flat_key_absent(self) -> None:
+        assert get_nested_value({"url": {"pathname": "/pricing"}}, "url.pathname") == "/pricing"
+
+    def test_flat_key_wins_when_both_present(self) -> None:
+        ctx = {"a.b": 1, "a": {"b": 2}}
+        assert get_nested_value(ctx, "a.b") == 1
+
+    def test_flat_none_stops_lookup_and_is_absent(self) -> None:
+        ctx = {"a.b": None, "a": {"b": 2}}
+        assert lookup_field(ctx, "a.b") is None
+        assert not evaluate_condition(cond("a.b", "exists"), ctx)
+        assert evaluate_condition(cond("a.b", "notExists"), ctx)
+
+    def test_missing_under_both_steps_is_undefined(self) -> None:
+        assert lookup_field({}, "url.pathname") is UNDEFINED
+        assert lookup_field({"url": None}, "url.pathname") is UNDEFINED
+        assert lookup_field({"url": "str"}, "url.pathname") is UNDEFINED
+        assert lookup_field({"referrer": "x"}, "url.pathname") is UNDEFINED
+
+    def test_undotted_field_identical_under_both_steps(self) -> None:
+        assert lookup_field({"plan": "pro"}, "plan") == "pro"
+        assert lookup_field({}, "plan") is UNDEFINED
+
+    def test_condition_matches_redirect_plugin_flat_shape(self) -> None:
+        c = cond("url.pathname", "eq", "/pricing")
+        assert evaluate_condition(c, {"url.pathname": "/pricing"})
+        assert evaluate_condition(c, {"url": {"pathname": "/pricing"}})
+
+    def test_precedence_in_both_directions(self) -> None:
+        c = cond("url.pathname", "eq", "/pricing")
+        assert evaluate_condition(c, {"url.pathname": "/pricing", "url": {"pathname": "/checkout"}})
+        assert not evaluate_condition(
+            c, {"url.pathname": "/checkout", "url": {"pathname": "/pricing"}}
+        )
+
+    def test_strict_typing_preserved_after_flat_lookup(self) -> None:
+        assert not evaluate_condition(cond("a.b", "gt", 1), {"a.b": "2"})
+        assert evaluate_condition(cond("a.b", "gt", 1), {"a.b": 2})
+
+    def test_non_mapping_context_never_raises(self) -> None:
+        assert lookup_field(None, "a.b") is UNDEFINED  # type: ignore[arg-type]
 
 
 class TestNotExists:

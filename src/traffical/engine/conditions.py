@@ -1,10 +1,13 @@
 """Condition evaluation: context predicates for policy eligibility.
 
 A policy's conditions are AND-ed; an empty condition list always matches.
-Field lookup uses dot-path notation into nested mappings/sequences
-(e.g. "user.name", "tags.0", "tags.length"). Unknown operators fail safe
-(no match). Operators: eq, neq, in, nin, gt, gte, lt, lte, contains,
-startsWith, endsWith, regex (re.search semantics of JS RegExp.test; invalid
+Field lookup (spec "Field lookup") is two-step: the literal flat key is tried
+first (a context entry named exactly "url.pathname", dots included), and only
+when no such key exists is the field split on "." and traversed into nested
+mappings/sequences (e.g. "user.name", "tags.0", "tags.length"). When both
+shapes are present the flat key wins. Unknown operators fail safe (no match).
+Operators: eq, neq, in, nin, gt, gte, lt, lte, contains, startsWith,
+endsWith, regex (re.search semantics of JS RegExp.test; invalid
 pattern -> False), exists, notExists (None and missing are both "not
 existing").
 
@@ -40,12 +43,23 @@ class _Undefined:
 
 
 _UNDEFINED: Final = _Undefined()
+UNDEFINED: Final = _UNDEFINED
 
 _CANONICAL_INDEX: Final = re.compile(r"0|[1-9][0-9]*")
 
 
+def lookup_field(context: Context, field: str) -> Any:
+    """Field lookup shared with the resolution engine's context-logging filter.
+
+    Returns the resolved value, or the ``UNDEFINED`` sentinel when the field is
+    absent under both the flat-key and the dot-path step (an explicit ``None``
+    is returned as ``None``). See ``_lookup`` for the rule.
+    """
+    return _lookup(context, field)
+
+
 def get_nested_value(obj: Context, path: str) -> Any:
-    """Resolves a dot-separated path into nested mappings; returns None when missing."""
+    """Resolves a field flat-key-first, then as a dot path; returns None when missing."""
     value = _lookup(obj, path)
     return None if value is _UNDEFINED else value
 
@@ -115,7 +129,19 @@ def evaluate_conditions(conditions: Sequence[Condition], context: Context) -> bo
 
 
 def _lookup(obj: Context, path: str) -> Any:
-    """Dot-path lookup returning the _UNDEFINED sentinel for missing segments."""
+    """Field lookup returning the _UNDEFINED sentinel when the field is missing.
+
+    1. Flat key: if ``obj`` carries a key equal to the full ``path`` (dots
+       included) its value is returned as-is — an explicit ``None`` is still a
+       hit (JS ``null``), and no traversal runs.
+    2. Nested: otherwise ``path`` is split on "." and walked; any segment
+       reached on ``None``, a primitive, or an out-of-range index yields
+       ``_UNDEFINED``.
+
+    Never raises on a missing path.
+    """
+    if isinstance(obj, Mapping) and path in obj:
+        return obj[path]
     current: Any = obj
     for part in path.split("."):
         if current is None or current is _UNDEFINED:

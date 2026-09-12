@@ -51,6 +51,7 @@ SUITES = (
     "expected_contextual_gamma_zero",
     "expected_contextual_high_floor",
     "expected_contextual_key_differs",
+    "expected_conditions_flat_dotted_key",
 )
 
 
@@ -206,7 +207,7 @@ def _run_case(
     # Per-policy expectations, for bundles that resolve more than one policy
     # per decision. `allocationKey` pins the warehouse join column; the
     # propensity pins the whole distribution, so a uniform fallback fails even
-    # on a seed where it happens to select the same arm.
+    # on a seed where it happens to select the same allocation.
     for policy_id, expected_policy in case.get("expectedPolicies", {}).items():
         layer = next((lyr for lyr in decision.metadata.layers if lyr.policy_id == policy_id), None)
         assert layer is not None, f"{label}: no resolved layer for policy {policy_id}"
