@@ -18,6 +18,12 @@ handler in batches::
 The sink never raises into the caller and never blocks it. When the queue is
 full the oldest item is dropped and counted. A handler that raises loses its
 batch, which is counted and reported; retrying is the handler's job.
+
+The background thread calls the handler with full batches of ``batch_size``
+items. Items that do not fill a batch go out once per ``flush_interval_seconds``.
+A running handler call is never interrupted, so ``flush(timeout)`` and
+``close(timeout)`` can exceed their timeout by the time one handler call
+takes. Give the handler its own timeout.
 """
 
 from __future__ import annotations
@@ -132,7 +138,11 @@ class BatchingSink(Generic[T]):
             self._flush_lock.release()
 
     def close(self, timeout: float | None = DEFAULT_SINK_CLOSE_TIMEOUT_SECONDS) -> None:
-        """Flushes, then stops the background thread (idempotent)."""
+        """Flushes, then stops the background thread (idempotent).
+
+        No new handler call starts after ``timeout``, but one that is running
+        is not interrupted.
+        """
         if self._closed:
             return
         self._closed = True
@@ -207,31 +217,47 @@ class BatchingSink(Generic[T]):
             )
             self._thread.start()
 
-    def _take_batch(self) -> list[T]:
+    def _take_batch(self, full_only: bool) -> list[T]:
         with self._lock:
-            count = min(self._batch_size, len(self._items))
+            queued = len(self._items)
+            if full_only and queued < self._batch_size:
+                return []
+            count = min(self._batch_size, queued)
             return [self._items.popleft() for _ in range(count)]
 
-    def _drain_locked(self, deadline: float | None) -> bool:
+    def _drain_locked(self, deadline: float | None, full_only: bool = False) -> bool:
+        """Delivers queued items; with ``full_only`` it leaves a partial batch queued."""
         while True:
             if deadline is not None and time.monotonic() >= deadline:
                 return self.queue_size == 0
-            batch = self._take_batch()
+            batch = self._take_batch(full_only)
             if not batch:
-                return True
-            try:
-                self._handler(batch)
-            except Exception as error:
-                with self._lock:
-                    self._failed += len(batch)
-                self._reporter.side_effect_error("sink.handler", error)
-            else:
-                with self._lock:
-                    self._delivered += len(batch)
+                return self.queue_size == 0
+            self._deliver(batch)
 
-    def _drain_in_background(self) -> None:
+    def _deliver(self, batch: list[T]) -> None:
+        try:
+            self._handler(batch)
+        except Exception as error:
+            with self._lock:
+                self._failed += len(batch)
+            self._reporter.side_effect_error("sink.handler", error)
+        else:
+            with self._lock:
+                self._delivered += len(batch)
+
+    def _drain_in_background(self, include_partial: bool) -> None:
+        """Delivers the full batches, then at most one partial batch.
+
+        It does not loop until the queue is empty: while items keep arriving
+        that would turn every handler call into a small batch.
+        """
         with self._flush_lock:
-            self._drain_locked(None)
+            self._drain_locked(None, full_only=True)
+            if include_partial:
+                batch = self._take_batch(full_only=False)
+                if batch:
+                    self._deliver(batch)
 
 
 def _run(
@@ -240,14 +266,21 @@ def _run(
     stop: threading.Event,
     interval: float,
 ) -> None:
+    # A wake-up before the interval has elapsed means a full batch is queued,
+    # and only full batches go out. Once per interval everything goes out, so
+    # items that never fill a batch wait at most one interval.
+    partial_due = time.monotonic() + interval
     while not stop.is_set():
-        wake.wait(timeout=interval)
+        wake.wait(timeout=max(0.0, partial_due - time.monotonic()))
         wake.clear()
         sink = sink_ref()
         if sink is None:
             return
-        # _drain_locked contains handler errors; this keeps the thread alive if
-        # the reporting path itself fails.
+        include_partial = time.monotonic() >= partial_due
+        # _deliver contains handler errors; this keeps the thread alive if the
+        # reporting path itself fails.
         with contextlib.suppress(Exception):
-            sink._drain_in_background()
+            sink._drain_in_background(include_partial)
         del sink
+        if include_partial:
+            partial_due = time.monotonic() + interval
