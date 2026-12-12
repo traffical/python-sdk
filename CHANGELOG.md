@@ -1,5 +1,41 @@
 # Changelog
 
+## [0.4.0](https://github.com/traffical/python-sdk/compare/v0.3.2...v0.4.0) (2026-12-12)
+
+
+### Features
+
+* add dedup_max_entries and close_timeout_seconds options ([35b351d](https://github.com/traffical/python-sdk/commit/35b351d3a61db774b76cfd78a58598f4b70f60bb))
+* add event_logger, assignment_entries() and BatchingSink ([35b351d](https://github.com/traffical/python-sdk/commit/35b351d3a61db774b76cfd78a58598f4b70f60bb))
+* **config:** add refresh_config() and a file cache for the last fetched bundle ([35b351d](https://github.com/traffical/python-sdk/commit/35b351d3a61db774b76cfd78a58598f4b70f60bb))
+* **engine:** validate config bundles and bound numeric inputs ([3fbbcbd](https://github.com/traffical/python-sdk/commit/3fbbcbd173366f4517213462d1c80a3c44da154e))
+* report contained errors through diagnostics, on_error and logs ([6d19620](https://github.com/traffical/python-sdk/commit/6d196202c81f6b34de1a7597b58cb28f3f08c3fb))
+
+
+### Bug Fixes
+
+* accept numeric scalars of numeric libraries in the context and in metric values ([35b351d](https://github.com/traffical/python-sdk/commit/35b351d3a61db774b76cfd78a58598f4b70f60bb))
+* **config:** do not report a fetch that shutdown interrupted ([35b351d](https://github.com/traffical/python-sdk/commit/35b351d3a61db774b76cfd78a58598f4b70f60bb))
+* **config:** report failed fetches and bound the refresh cadence ([6d19620](https://github.com/traffical/python-sdk/commit/6d196202c81f6b34de1a7597b58cb28f3f08c3fb))
+* **config:** return from wait_for_ready() once the first fetch has finished ([6d19620](https://github.com/traffical/python-sdk/commit/6d196202c81f6b34de1a7597b58cb28f3f08c3fb))
+* **events:** bound close() as a whole and cap a batch at 1,000 events ([35b351d](https://github.com/traffical/python-sdk/commit/35b351d3a61db774b76cfd78a58598f4b70f60bb))
+* **events:** deliver events tracked from another thread on the async client ([35b351d](https://github.com/traffical/python-sdk/commit/35b351d3a61db774b76cfd78a58598f4b70f60bb))
+* **events:** take a track event's unit key from its decision and warn when it is missing ([35b351d](https://github.com/traffical/python-sdk/commit/35b351d3a61db774b76cfd78a58598f4b70f60bb))
+* **events:** write non-finite numbers as null and retry HTTP 408 ([6d19620](https://github.com/traffical/python-sdk/commit/6d196202c81f6b34de1a7597b58cb28f3f08c3fb))
+* open new HTTP connections in a forked child ([6d19620](https://github.com/traffical/python-sdk/commit/6d196202c81f6b34de1a7597b58cb28f3f08c3fb))
+
+
+### Performance Improvements
+
+* **engine:** encode event ids with the standard library's base32 ([c8081c6](https://github.com/traffical/python-sdk/commit/c8081c606f2bdd14a095ed2be2a10fdd95256d20))
+* **events:** evict expired dedup entries without scanning the cache ([0c54f73](https://github.com/traffical/python-sdk/commit/0c54f739670893e7b78a96843f1f0a3335b3222a))
+
+
+### Documentation
+
+* describe error handling, diagnostics and fork behaviour ([4fd5885](https://github.com/traffical/python-sdk/commit/4fd5885d545842a81576e45f5f4d25650300d7a4))
+* describe event logging, the config cache, server sizing and shutdown ([ac5583d](https://github.com/traffical/python-sdk/commit/ac5583d3f9485cd4aba717774ccafb3864a21211))
+
 ## [0.3.2](https://github.com/traffical/python-sdk/compare/v0.3.1...v0.3.2) (2026-09-12)
 
 
