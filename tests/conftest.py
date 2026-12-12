@@ -1,4 +1,10 @@
-"""Shared test helpers: sdk-spec path resolution and conformance fixture loading."""
+"""Shared test helpers: sdk-spec path resolution and conformance fixture loading.
+
+Conformance tests skip when the sdk-spec checkout is absent, which is right
+for a contributor without it but would let CI pass without running them.
+Setting ``TRAFFICAL_REQUIRE_SPEC_FIXTURES=1`` turns a missing checkout into a
+failed run.
+"""
 
 import json
 import os
@@ -25,6 +31,17 @@ def load_fixture(name: str) -> Any:
     path = sdk_spec_path() / "test-vectors" / "fixtures" / file_name
     with path.open(encoding="utf-8") as f:
         return json.load(f)
+
+
+def spec_fixtures_available() -> bool:
+    return (sdk_spec_path() / "test-vectors" / "fixtures").is_dir()
+
+
+def pytest_sessionstart(session: pytest.Session) -> None:
+    if os.environ.get("TRAFFICAL_REQUIRE_SPEC_FIXTURES") == "1" and not spec_fixtures_available():
+        raise pytest.UsageError(
+            f"sdk-spec fixtures are required but were not found at {sdk_spec_path()}"
+        )
 
 
 @pytest.fixture(scope="session")
