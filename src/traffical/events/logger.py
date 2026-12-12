@@ -16,6 +16,7 @@ from collections.abc import Callable
 
 import httpx
 
+from traffical.diagnostics import ErrorReporter
 from traffical.events.flusher import (
     DEFAULT_BACKOFF_BASE,
     DEFAULT_BATCH_SIZE,
@@ -54,6 +55,7 @@ class EventPipeline:
         transport: httpx.BaseTransport | None = None,
         disable_cloud_events: bool = False,
         register_atexit: bool = True,
+        reporter: ErrorReporter | None = None,
     ) -> None:
         self._cloud_enabled = not disable_cloud_events
         self._queue = EventQueue(max_queue_size)
@@ -70,6 +72,7 @@ class EventPipeline:
                 backoff_base=backoff_base,
                 request_timeout=request_timeout,
                 transport=transport,
+                reporter=reporter,
             )
             self._flusher.start()
             self._finalizer = weakref.finalize(self, _shutdown_flusher, self._flusher)
@@ -125,6 +128,11 @@ class EventPipeline:
         return self._queue.dropped_count
 
     @property
+    def rejected_count(self) -> int:
+        """Events dropped because they could not be serialized or were refused."""
+        return self._flusher.rejected_count if self._flusher is not None else 0
+
+    @property
     def delivery_disabled(self) -> bool:
         """True when cloud delivery is off (option or 401)."""
         return self._flusher is None or self._flusher.disabled
@@ -152,6 +160,7 @@ class AsyncEventPipeline:
         request_timeout: float = DEFAULT_REQUEST_TIMEOUT,
         transport: httpx.AsyncBaseTransport | None = None,
         disable_cloud_events: bool = False,
+        reporter: ErrorReporter | None = None,
     ) -> None:
         self._queue = EventQueue(max_queue_size)
         self._flusher: AsyncEventFlusher | None = None
@@ -166,6 +175,7 @@ class AsyncEventPipeline:
                 backoff_base=backoff_base,
                 request_timeout=request_timeout,
                 transport=transport,
+                reporter=reporter,
             )
         self._closed = False
 
@@ -198,6 +208,10 @@ class AsyncEventPipeline:
     @property
     def dropped_count(self) -> int:
         return self._queue.dropped_count
+
+    @property
+    def rejected_count(self) -> int:
+        return self._flusher.rejected_count if self._flusher is not None else 0
 
     @property
     def delivery_disabled(self) -> bool:

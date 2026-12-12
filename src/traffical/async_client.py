@@ -9,7 +9,6 @@ because task creation needs a running event loop.
 from __future__ import annotations
 
 import asyncio
-import logging
 import time
 from collections.abc import Mapping
 from types import TracebackType
@@ -17,23 +16,30 @@ from typing import Any
 
 import httpx
 
+from traffical._fork import register_fork_aware
 from traffical.client import (
     RESOLVE_PATH,
     DecisionCache,
+    ResolveRequestError,
     build_decision_event,
+    build_diagnostics,
     build_exposure_event,
     build_track_event,
     decision_from_resolve_response,
     fallback_decision,
+    load_local_config,
     overlay_assignments,
+    parse_resolve_response,
     resolve_headers,
     resolve_request_body,
+    safe_defaults,
     surviving_exposure_layers,
     utc_now_iso,
 )
 from traffical.config.poller import DEFAULT_INTERVAL_SECONDS, AsyncConfigPoller
 from traffical.config.readiness import AsyncBundleStore
-from traffical.config.source import ConfigSource, HTTPConfigSource, coerce_bundle
+from traffical.config.source import ConfigSource, HTTPConfigSource
+from traffical.diagnostics import Diagnostics, ErrorReporter
 from traffical.engine.ids import new_decision_id
 from traffical.engine.resolution import decide as engine_decide
 from traffical.engine.resolution import resolve_parameters
@@ -47,8 +53,6 @@ from traffical.events.dedup import (
 from traffical.events.logger import AsyncEventPipeline
 from traffical.options import SDK_NAME, SDK_VERSION, TrafficalClientOptions
 
-logger = logging.getLogger("traffical")
-
 
 class AsyncTrafficalClient:
     """Asyncio Traffical SDK client (bundle or server evaluation mode)."""
@@ -57,11 +61,9 @@ class AsyncTrafficalClient:
         self._options = options
         self._closed = False
         self._started = False
+        self._reporter = ErrorReporter(options.on_error)
 
-        initial: ConfigBundle | None = (
-            coerce_bundle(options.local_config) if options.local_config is not None else None
-        )
-        self._store = AsyncBundleStore(initial=initial)
+        self._store = AsyncBundleStore(initial=load_local_config(options, self._reporter))
 
         self._source: ConfigSource | None = None
         self._owns_source = False
@@ -87,7 +89,9 @@ class AsyncTrafficalClient:
                 if options.refresh_interval_seconds > 0
                 else DEFAULT_INTERVAL_SECONDS
             )
-            self._poller = AsyncConfigPoller(source, self._store, interval=interval)
+            self._poller = AsyncConfigPoller(
+                source, self._store, interval=interval, reporter=self._reporter
+            )
         else:
             self._resolve_client = httpx.AsyncClient(
                 timeout=options.resolve_timeout_seconds, transport=options.async_transport
@@ -103,6 +107,7 @@ class AsyncTrafficalClient:
             request_timeout=options.events_timeout_seconds,
             transport=options.async_transport,
             disable_cloud_events=options.disable_cloud_events,
+            reporter=self._reporter,
         )
         self._decision_dedup = DecisionDeduplicator(ttl_seconds=options.decision_dedup_ttl_seconds)
         self._exposure_dedup = (
@@ -119,7 +124,16 @@ class AsyncTrafficalClient:
             env=options.env,
             sdk_name=SDK_NAME,
             sdk_version=SDK_VERSION,
+            reporter=self._reporter,
         )
+        # Locks held by another thread at fork time would never be released in
+        # the child, so they are re-armed there.
+        register_fork_aware(self._reporter)
+        register_fork_aware(self._decision_dedup)
+        if self._exposure_dedup is not None:
+            register_fork_aware(self._exposure_dedup)
+        register_fork_aware(self._decision_cache)
+        register_fork_aware(self._assignments)
 
     @property
     def options(self) -> TrafficalClientOptions:
@@ -139,12 +153,37 @@ class AsyncTrafficalClient:
         elif self._oneshot_task is None:
             self._oneshot_task = asyncio.get_running_loop().create_task(self._poller.poll_once())
 
+    def get_diagnostics(self) -> Diagnostics:
+        """Counters for contained errors, config refresh health and event delivery.
+
+        Cheap enough to call from a health check or a metrics scrape. A
+        non-zero ``consecutive_config_fetch_failures`` or ``has_bundle ==
+        False`` means the client is serving stale values or caller defaults.
+        """
+        try:
+            return build_diagnostics(
+                self._reporter, self._store.bundle, self._pipeline, self._options
+            )
+        except Exception:
+            return Diagnostics()
+
     async def wait_for_ready(self, timeout: float | None = None) -> bool:
-        """Waits until a config bundle is available (always True in server mode)."""
-        if self._options.evaluation_mode == "server":
-            return True
-        self._ensure_alive()
-        return await self._store.wait_for_ready(timeout)
+        """Waits for the first config bundle; True when one is available.
+
+        Without a timeout this returns as soon as the first fetch attempt has
+        finished, so it returns False instead of waiting forever when the
+        config cannot be fetched (the client then serves caller defaults and
+        keeps retrying in the background). With a timeout it waits for a
+        bundle until the timeout elapses. Always True in server mode.
+        """
+        try:
+            if self._options.evaluation_mode == "server":
+                return True
+            self._ensure_alive()
+            return await self._store.wait_for_ready(timeout)
+        except Exception as error:
+            self._reporter.side_effect_error("wait_for_ready", error)
+            return False
 
     async def get_params(
         self, context: Context, defaults: Mapping[str, ParameterValue]
@@ -154,13 +193,11 @@ class AsyncTrafficalClient:
             self._ensure_alive()
             if self._options.evaluation_mode == "server":
                 data = await self._post_resolve(context, defaults)
-                if data is None:
-                    return dict(defaults)
                 return overlay_assignments(defaults, data.get("assignments") or {})
             return resolve_parameters(self._store.bundle, context, defaults)
-        except Exception:
-            logger.exception("Traffical get_params failed; returning defaults")
-            return dict(defaults)
+        except Exception as error:
+            self._contain("get_params", error)
+            return safe_defaults(defaults)
 
     async def decide(self, context: Context, defaults: Mapping[str, ParameterValue]) -> Decision:
         """Full decision with tracking metadata (fail-open to defaults)."""
@@ -169,11 +206,8 @@ class AsyncTrafficalClient:
             self._ensure_alive()
             start = time.monotonic()
             if self._options.evaluation_mode == "server":
-                data = await self._post_resolve(context, defaults)
-                decision = (
-                    decision_from_resolve_response(data, defaults)
-                    if data is not None
-                    else fallback_decision(defaults, timestamp)
+                decision = decision_from_resolve_response(
+                    await self._post_resolve(context, defaults), defaults
                 )
             else:
                 decision = engine_decide(
@@ -185,15 +219,18 @@ class AsyncTrafficalClient:
                 )
             latency_ms = round((time.monotonic() - start) * 1000.0)
             self._decision_cache.put(decision)
-        except Exception:
-            logger.exception("Traffical decide failed; returning defaults")
+        except Exception as error:
+            self._contain("decide", error)
             return fallback_decision(defaults, timestamp)
-        try:
-            if self._options.track_decisions:
+        if self._options.track_decisions:
+            try:
                 self._track_decision(decision, list(defaults), latency_ms)
+            except Exception as error:
+                self._reporter.side_effect_error("decide.track", error)
+        try:
             self._assignments.emit(decision, "decision")
-        except Exception:
-            logger.exception("Traffical decision tracking failed; decision still returned")
+        except Exception as error:
+            self._reporter.side_effect_error("decide.assignment_log", error, "assignment_log")
         return decision
 
     def track_exposure(self, decision: Decision) -> None:
@@ -205,12 +242,17 @@ class AsyncTrafficalClient:
         """
         try:
             self._assignments.emit(decision, "exposure")
+        except Exception as error:
+            self._reporter.side_effect_error(
+                "track_exposure.assignment_log", error, "assignment_log"
+            )
+        try:
             layers = surviving_exposure_layers(decision, self._exposure_dedup)
             event = build_exposure_event(decision, self._options, utc_now_iso(), layers)
             if event is not None:
                 self._pipeline.emit(event)
-        except Exception:
-            logger.exception("Traffical track_exposure failed; event dropped")
+        except Exception as error:
+            self._reporter.side_effect_error("track_exposure", error)
 
     def track(
         self,
@@ -249,15 +291,15 @@ class AsyncTrafficalClient:
                 session_id=session_id,
             )
             self._pipeline.emit(event)
-        except Exception:
-            logger.exception("Traffical track failed; event dropped")
+        except Exception as error:
+            self._reporter.side_effect_error("track", error)
 
     async def flush_events(self, timeout: float | None = None) -> bool:
         """Flushes pending events; True if the queue drained within the timeout."""
         try:
             return await self._pipeline.flush(timeout)
-        except Exception:
-            logger.exception("Traffical flush_events failed")
+        except Exception as error:
+            self._reporter.side_effect_error("flush_events", error)
             return False
 
     async def close(self, timeout: float | None = None) -> None:
@@ -275,8 +317,8 @@ class AsyncTrafficalClient:
             if self._resolve_client is not None:
                 await self._resolve_client.aclose()
             await self._pipeline.close(timeout)
-        except Exception:
-            logger.exception("Traffical close failed")
+        except Exception as error:
+            self._reporter.side_effect_error("close", error)
 
     async def __aenter__(self) -> AsyncTrafficalClient:
         self.start()
@@ -298,28 +340,25 @@ class AsyncTrafficalClient:
             return
         self._poller.ensure_alive()
 
+    def _contain(self, tag: str, error: Exception) -> None:
+        self._reporter.resolution_error(tag, error, expected=isinstance(error, ResolveRequestError))
+
     async def _post_resolve(
         self, context: Context, defaults: Mapping[str, ParameterValue]
-    ) -> Mapping[str, Any] | None:
-        assert self._resolve_client is not None
+    ) -> Mapping[str, Any]:
+        client = self._resolve_client
+        if client is None:
+            raise ResolveRequestError("resolve client is not available")
         url = f"{self._options.base_url.rstrip('/')}{RESOLVE_PATH}"
         try:
-            response = await self._resolve_client.post(
+            response = await client.post(
                 url,
                 json=resolve_request_body(context, self._options.env, defaults),
                 headers=resolve_headers(self._options),
             )
         except httpx.HTTPError as exc:
-            logger.warning("Traffical resolve request failed: %s", exc)
-            return None
-        if not response.is_success:
-            logger.warning("Traffical resolve returned HTTP %s", response.status_code)
-            return None
-        data = response.json()
-        if not isinstance(data, Mapping):
-            logger.warning("Traffical resolve returned a non-object payload")
-            return None
-        return data
+            raise ResolveRequestError(f"resolve request failed: {type(exc).__name__}") from exc
+        return parse_resolve_response(response)
 
     def _track_decision(
         self, decision: Decision, requested_parameters: list[str], latency_ms: int

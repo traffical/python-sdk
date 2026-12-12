@@ -1,19 +1,21 @@
 """Traffical Python SDK.
 
 Public surface: TrafficalClient / AsyncTrafficalClient / TrafficalClientOptions
-plus the engine result types, the BYO assignment-logger types and the
-exceptions raised by the public constructors. The pure engine lives in
+plus the engine result types, the BYO assignment-logger types, the diagnostics
+types and the config-source exception. The pure engine lives in
 traffical.engine.
 """
 
 from traffical.async_client import AsyncTrafficalClient
 from traffical.client import TrafficalClient
 from traffical.config.source import ConfigSourceError
+from traffical.diagnostics import Diagnostics, ErrorCallback, ErrorInfo
 from traffical.engine.types import (
     ConfigBundle,
     Context,
     Decision,
     DecisionMetadata,
+    DecisionReason,
     LayerMetadata,
     ParameterValue,
 )
@@ -36,6 +38,10 @@ __all__ = [
     "Context",
     "Decision",
     "DecisionMetadata",
+    "DecisionReason",
+    "Diagnostics",
+    "ErrorCallback",
+    "ErrorInfo",
     "EvaluationMode",
     "LayerMetadata",
     "ParameterValue",

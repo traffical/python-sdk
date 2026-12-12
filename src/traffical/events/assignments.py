@@ -11,21 +11,20 @@ independent of ``track_decisions``, decision deduplication and
 
 from __future__ import annotations
 
-import logging
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, Literal
 
+from traffical.diagnostics import ErrorReporter
 from traffical.engine.ids import new_assignment_id
 from traffical.engine.types import Decision
 from traffical.events.dedup import DecisionDeduplicator
+from traffical.events.jsonsafe import json_safe
 
 AssignmentType = Literal["decision", "exposure"]
 
 ASSIGNMENT_LOGGER_DEDUP_MAX_ENTRIES = 10_000
 ASSIGNMENT_LOGGER_DEDUP_TTL_SECONDS = 3600.0
-
-logger = logging.getLogger("traffical.events")
 
 
 @dataclass(frozen=True)
@@ -66,7 +65,9 @@ class AssignmentLogEntry:
 
         ``probability`` is emitted as ``propensity`` and ``id`` as
         ``assignment_id``; ``properties`` (filtered context) are spread into
-        the top level as CUPED covariates.
+        the top level as CUPED covariates. A property never replaces one of
+        the row's own columns, and a non-finite number is written as None so
+        the row serializes to valid JSON.
         """
         row: dict[str, Any] = {
             "unit_key": self.unit_key,
@@ -90,7 +91,9 @@ class AssignmentLogEntry:
             "config_version": self.config_version,
         }
         if self.properties is not None:
-            row.update(self.properties)
+            for name, value in self.properties.items():
+                if name not in row:
+                    row[name] = json_safe(value)
         return row
 
 
@@ -110,8 +113,10 @@ class AssignmentLogEmitter:
         env: str,
         sdk_name: str,
         sdk_version: str,
+        reporter: ErrorReporter | None = None,
     ) -> None:
         self._callback = callback
+        self._reporter = reporter if reporter is not None else ErrorReporter()
         self._org_id = org_id
         self._project_id = project_id
         self._env = env
@@ -169,8 +174,8 @@ class AssignmentLogEmitter:
             )
             try:
                 callback(entry)
-            except Exception:
-                logger.exception("Traffical assignment_logger callback raised; ignoring")
+            except Exception as error:
+                self._reporter.side_effect_error("assignment_logger", error, "assignment_log")
 
     def handle_fork(self) -> None:
         if self._dedup is not None:

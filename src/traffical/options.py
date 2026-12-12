@@ -9,6 +9,7 @@ from typing import Any, Literal
 import httpx
 
 from traffical.config.source import DEFAULT_BASE_URL, ConfigSource
+from traffical.diagnostics import ErrorCallback
 from traffical.engine.types import ConfigBundle
 from traffical.events.assignments import AssignmentLogger
 from traffical.events.flusher import (
@@ -42,9 +43,16 @@ class TrafficalClientOptions:
     test seams for httpx (e.g. MockTransport).
 
     Duration options carry an explicit ``_seconds`` suffix (spec 0.7.0 A1);
-    ``local_config`` is the build-time baked fallback bundle. Exposure session
-    deduplication is on by default (``deduplicate_exposures``) with a
+    ``local_config`` is the build-time baked fallback bundle. It is validated
+    like a fetched bundle; an invalid one is dropped and reported, and the
+    client serves caller defaults until a valid bundle arrives. Exposure
+    session deduplication is on by default (``deduplicate_exposures``) with a
     30-minute TTL (``exposure_session_ttl_seconds``).
+
+    ``on_error(tag, error)`` is called for every error the SDK contains, at
+    most once per interval for each distinct failure. Use it to forward
+    contained errors to your own error tracking. It runs on the thread where
+    the failure happened, so it must be fast and must not block.
     """
 
     api_key: str
@@ -72,6 +80,7 @@ class TrafficalClientOptions:
     config_source: ConfigSource | None = None
     transport: httpx.BaseTransport | None = None
     async_transport: httpx.AsyncBaseTransport | None = None
+    on_error: ErrorCallback | None = None
 
     def __post_init__(self) -> None:
         if self.evaluation_mode not in ("bundle", "server"):

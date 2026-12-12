@@ -1,12 +1,14 @@
 """Synchronous Traffical client: config delivery + pure engine + event pipeline.
 
-Every public method is fail-open: errors are logged to the "traffical"
-logger and the caller-provided defaults win; user code paths never raise.
+Every public method is fail-open: the caller-provided defaults win and user
+code paths never raise. A contained error is counted, reported at a bounded
+rate to the "traffical" logger and to ``on_error``, and visible through
+``get_diagnostics()`` and ``decision.metadata.reason``.
 """
 
 from __future__ import annotations
 
-import logging
+import dataclasses
 import threading
 import time
 from collections import OrderedDict
@@ -21,14 +23,17 @@ from traffical._fork import register_fork_aware
 from traffical.config.poller import DEFAULT_INTERVAL_SECONDS, ConfigPoller
 from traffical.config.readiness import BundleStore
 from traffical.config.source import ConfigSource, HTTPConfigSource, coerce_bundle
+from traffical.diagnostics import Diagnostics, ErrorReporter
 from traffical.engine.ids import new_decision_id, new_exposure_id, new_track_event_id
+from traffical.engine.limits import exact_int, finite_number
 from traffical.engine.resolution import decide as engine_decide
-from traffical.engine.resolution import resolve_parameters
+from traffical.engine.resolution import decision_reason, resolve_parameters
 from traffical.engine.types import (
     ConfigBundle,
     Context,
     Decision,
     DecisionMetadata,
+    DecisionReason,
     LayerMetadata,
     ParameterValue,
 )
@@ -39,14 +44,16 @@ from traffical.events.dedup import (
     exposure_dedup_key,
     hash_assignments,
 )
-from traffical.events.logger import EventPipeline
+from traffical.events.logger import AsyncEventPipeline, EventPipeline
 from traffical.events.queue import Event
 from traffical.options import SDK_NAME, SDK_VERSION, TrafficalClientOptions
 
-logger = logging.getLogger("traffical")
-
 RESOLVE_PATH = "/v1/resolve"
 DECISION_CACHE_MAX_SIZE = 1000
+
+
+class ResolveRequestError(Exception):
+    """The resolve endpoint was unreachable or returned an unusable response."""
 
 
 def utc_now_iso() -> str:
@@ -74,20 +81,27 @@ def layer_to_wire(layer: LayerMetadata) -> dict[str, Any]:
     return wire
 
 
+def _wire_string(value: Any) -> str | None:
+    return value if isinstance(value, str) else None
+
+
 def layer_from_wire(data: Mapping[str, Any]) -> LayerMetadata:
+    """One layer of a resolve response. A field of the wrong type is read as absent."""
+    bucket = exact_int(data.get("bucket"))
+    probability = finite_number(data.get("probability"))
     return LayerMetadata(
         layer_id=data["layerId"],
-        bucket=int(data.get("bucket", -1)),
-        policy_id=data.get("policyId"),
-        policy_key=data.get("policyKey"),
-        allocation_id=data.get("allocationId"),
-        allocation_name=data.get("allocationName"),
-        allocation_key=data.get("allocationKey"),
-        unit_key=data.get("unitKey"),
-        unit_key_value=data.get("unitKeyValue"),
-        probability=data.get("probability"),
-        model_version=data.get("modelVersion"),
-        attribution_only=bool(data.get("attributionOnly", False)),
+        bucket=bucket if bucket is not None else -1,
+        policy_id=_wire_string(data.get("policyId")),
+        policy_key=_wire_string(data.get("policyKey")),
+        allocation_id=_wire_string(data.get("allocationId")),
+        allocation_name=_wire_string(data.get("allocationName")),
+        allocation_key=_wire_string(data.get("allocationKey")),
+        unit_key=_wire_string(data.get("unitKey")),
+        unit_key_value=_wire_string(data.get("unitKeyValue")),
+        probability=float(probability) if probability is not None else None,
+        model_version=_wire_string(data.get("modelVersion")),
+        attribution_only=data.get("attributionOnly") is True,
     )
 
 
@@ -112,26 +126,85 @@ def decision_from_resolve_response(
     present (JS/PHP/iOS parity).
     """
     meta = data.get("metadata") or {}
+    layers = tuple(layer_from_wire(item) for item in meta.get("layers") or ())
+    filtered_context = meta.get("filteredContext")
     return Decision(
-        decision_id=data.get("decisionId") or new_decision_id(),
+        decision_id=_wire_string(data.get("decisionId")) or new_decision_id(),
         assignments=overlay_assignments(defaults, data.get("assignments") or {}),
         metadata=DecisionMetadata(
-            timestamp=meta.get("timestamp") or utc_now_iso(),
-            unit_key_value=meta.get("unitKeyValue") or "",
-            layers=tuple(layer_from_wire(item) for item in meta.get("layers") or ()),
-            filtered_context=meta.get("filteredContext"),
-            config_version=data.get("configVersion")
-            or meta.get("configVersion")
-            or data.get("stateVersion"),
+            timestamp=_wire_string(meta.get("timestamp")) or utc_now_iso(),
+            unit_key_value=_wire_string(meta.get("unitKeyValue")) or "",
+            layers=layers,
+            filtered_context=(
+                dict(filtered_context) if isinstance(filtered_context, Mapping) else None
+            ),
+            config_version=_wire_string(data.get("configVersion"))
+            or _wire_string(meta.get("configVersion"))
+            or _wire_string(data.get("stateVersion")),
+            reason=decision_reason(True, layers),
         ),
     )
 
 
-def fallback_decision(defaults: Mapping[str, ParameterValue], timestamp: str) -> Decision:
+def safe_defaults(defaults: Any) -> dict[str, ParameterValue]:
+    """A copy of the caller's defaults; empty when they are not a mapping."""
+    try:
+        return dict(defaults)
+    except Exception:
+        return {}
+
+
+def fallback_decision(
+    defaults: Mapping[str, ParameterValue], timestamp: str, reason: DecisionReason = "error"
+) -> Decision:
+    """The decision returned when resolution could not run: the caller's defaults."""
     return Decision(
         decision_id=new_decision_id(),
-        assignments=dict(defaults),
-        metadata=DecisionMetadata(timestamp=timestamp, unit_key_value="", layers=()),
+        assignments=safe_defaults(defaults),
+        metadata=DecisionMetadata(timestamp=timestamp, unit_key_value="", layers=(), reason=reason),
+    )
+
+
+def parse_resolve_response(response: httpx.Response) -> Mapping[str, Any]:
+    """The JSON object of a successful resolve response; raises otherwise."""
+    if not response.is_success:
+        raise ResolveRequestError(f"resolve returned HTTP {response.status_code}")
+    try:
+        data = response.json()
+    except ValueError as exc:
+        raise ResolveRequestError("resolve response was not valid JSON") from exc
+    if not isinstance(data, Mapping):
+        raise ResolveRequestError("resolve returned a non-object payload")
+    return data
+
+
+def load_local_config(
+    options: TrafficalClientOptions, reporter: ErrorReporter
+) -> ConfigBundle | None:
+    """The validated ``local_config`` bundle; None (and a report) when it is invalid."""
+    if options.local_config is None:
+        return None
+    try:
+        return coerce_bundle(options.local_config)
+    except Exception as error:
+        reporter.bundle_rejected("local_config", error)
+        return None
+
+
+def build_diagnostics(
+    reporter: ErrorReporter,
+    bundle: ConfigBundle | None,
+    pipeline: EventPipeline | AsyncEventPipeline,
+    options: TrafficalClientOptions,
+) -> Diagnostics:
+    return dataclasses.replace(
+        reporter.counters(),
+        has_bundle=bundle is not None,
+        config_version=bundle.version if bundle is not None else None,
+        events_dropped=pipeline.dropped_count,
+        events_rejected=pipeline.rejected_count,
+        event_queue_size=pipeline.queue_size,
+        event_delivery_disabled=(not options.disable_cloud_events and pipeline.delivery_disabled),
     )
 
 
@@ -359,11 +432,9 @@ class TrafficalClient:
     def __init__(self, options: TrafficalClientOptions) -> None:
         self._options = options
         self._closed = False
+        self._reporter = ErrorReporter(options.on_error)
 
-        initial: ConfigBundle | None = (
-            coerce_bundle(options.local_config) if options.local_config is not None else None
-        )
-        self._store = BundleStore(initial=initial)
+        self._store = BundleStore(initial=load_local_config(options, self._reporter))
 
         self._source: ConfigSource | None = None
         self._owns_source = False
@@ -389,7 +460,9 @@ class TrafficalClient:
                 if options.refresh_interval_seconds > 0
                 else DEFAULT_INTERVAL_SECONDS
             )
-            self._poller = ConfigPoller(source, self._store, interval=interval)
+            self._poller = ConfigPoller(
+                source, self._store, interval=interval, reporter=self._reporter
+            )
             if options.refresh_interval_seconds > 0:
                 self._poller.start()
             else:
@@ -414,6 +487,7 @@ class TrafficalClient:
             request_timeout=options.events_timeout_seconds,
             transport=options.transport,
             disable_cloud_events=options.disable_cloud_events,
+            reporter=self._reporter,
         )
         self._decision_dedup = DecisionDeduplicator(ttl_seconds=options.decision_dedup_ttl_seconds)
         self._exposure_dedup = (
@@ -430,12 +504,16 @@ class TrafficalClient:
             env=options.env,
             sdk_name=SDK_NAME,
             sdk_version=SDK_VERSION,
+            reporter=self._reporter,
         )
+        register_fork_aware(self._reporter)
+        register_fork_aware(self._store)
         register_fork_aware(self._decision_dedup)
         if self._exposure_dedup is not None:
             register_fork_aware(self._exposure_dedup)
         register_fork_aware(self._decision_cache)
         register_fork_aware(self._assignments)
+        register_fork_aware(self)
 
     @property
     def options(self) -> TrafficalClientOptions:
@@ -445,12 +523,37 @@ class TrafficalClient:
     def bundle(self) -> ConfigBundle | None:
         return self._store.bundle
 
+    def get_diagnostics(self) -> Diagnostics:
+        """Counters for contained errors, config refresh health and event delivery.
+
+        Cheap enough to call from a health check or a metrics scrape. A
+        non-zero ``consecutive_config_fetch_failures`` or ``has_bundle ==
+        False`` means the client is serving stale values or caller defaults.
+        """
+        try:
+            return build_diagnostics(
+                self._reporter, self._store.bundle, self._pipeline, self._options
+            )
+        except Exception:
+            return Diagnostics()
+
     def wait_for_ready(self, timeout: float | None = None) -> bool:
-        """Blocks until a config bundle is available (always True in server mode)."""
-        if self._options.evaluation_mode == "server":
-            return True
-        self._ensure_alive()
-        return self._store.wait_for_ready(timeout)
+        """Waits for the first config bundle; True when one is available.
+
+        Without a timeout this returns as soon as the first fetch attempt has
+        finished, so it returns False instead of blocking when the config
+        cannot be fetched (the client then serves caller defaults and keeps
+        retrying in the background). With a timeout it waits for a bundle
+        until the timeout elapses. Always True in server mode.
+        """
+        try:
+            if self._options.evaluation_mode == "server":
+                return True
+            self._ensure_alive()
+            return self._store.wait_for_ready(timeout)
+        except Exception as error:
+            self._reporter.side_effect_error("wait_for_ready", error)
+            return False
 
     def get_params(
         self, context: Context, defaults: Mapping[str, ParameterValue]
@@ -460,13 +563,11 @@ class TrafficalClient:
             self._ensure_alive()
             if self._options.evaluation_mode == "server":
                 data = self._post_resolve(context, defaults)
-                if data is None:
-                    return dict(defaults)
                 return overlay_assignments(defaults, data.get("assignments") or {})
             return resolve_parameters(self._store.bundle, context, defaults)
-        except Exception:
-            logger.exception("Traffical get_params failed; returning defaults")
-            return dict(defaults)
+        except Exception as error:
+            self._contain("get_params", error)
+            return safe_defaults(defaults)
 
     def decide(self, context: Context, defaults: Mapping[str, ParameterValue]) -> Decision:
         """Full decision with tracking metadata (fail-open to defaults)."""
@@ -475,11 +576,8 @@ class TrafficalClient:
             self._ensure_alive()
             start = time.monotonic()
             if self._options.evaluation_mode == "server":
-                data = self._post_resolve(context, defaults)
-                decision = (
-                    decision_from_resolve_response(data, defaults)
-                    if data is not None
-                    else fallback_decision(defaults, timestamp)
+                decision = decision_from_resolve_response(
+                    self._post_resolve(context, defaults), defaults
                 )
             else:
                 decision = engine_decide(
@@ -491,15 +589,18 @@ class TrafficalClient:
                 )
             latency_ms = round((time.monotonic() - start) * 1000.0)
             self._decision_cache.put(decision)
-        except Exception:
-            logger.exception("Traffical decide failed; returning defaults")
+        except Exception as error:
+            self._contain("decide", error)
             return fallback_decision(defaults, timestamp)
-        try:
-            if self._options.track_decisions:
+        if self._options.track_decisions:
+            try:
                 self._track_decision(decision, list(defaults), latency_ms)
+            except Exception as error:
+                self._reporter.side_effect_error("decide.track", error)
+        try:
             self._assignments.emit(decision, "decision")
-        except Exception:
-            logger.exception("Traffical decision tracking failed; decision still returned")
+        except Exception as error:
+            self._reporter.side_effect_error("decide.assignment_log", error, "assignment_log")
         return decision
 
     def track_exposure(self, decision: Decision) -> None:
@@ -511,12 +612,17 @@ class TrafficalClient:
         """
         try:
             self._assignments.emit(decision, "exposure")
+        except Exception as error:
+            self._reporter.side_effect_error(
+                "track_exposure.assignment_log", error, "assignment_log"
+            )
+        try:
             layers = surviving_exposure_layers(decision, self._exposure_dedup)
             event = build_exposure_event(decision, self._options, utc_now_iso(), layers)
             if event is not None:
                 self._pipeline.emit(event)
-        except Exception:
-            logger.exception("Traffical track_exposure failed; event dropped")
+        except Exception as error:
+            self._reporter.side_effect_error("track_exposure", error)
 
     def track(
         self,
@@ -555,15 +661,15 @@ class TrafficalClient:
                 session_id=session_id,
             )
             self._pipeline.emit(event)
-        except Exception:
-            logger.exception("Traffical track failed; event dropped")
+        except Exception as error:
+            self._reporter.side_effect_error("track", error)
 
     def flush_events(self, timeout: float | None = None) -> bool:
         """Blocking flush; True if the event queue drained within the timeout."""
         try:
             return self._pipeline.flush(timeout)
-        except Exception:
-            logger.exception("Traffical flush_events failed")
+        except Exception as error:
+            self._reporter.side_effect_error("flush_events", error)
             return False
 
     def close(self, timeout: float | None = None) -> None:
@@ -582,8 +688,19 @@ class TrafficalClient:
             if self._resolve_client is not None:
                 self._resolve_client.close()
             self._pipeline.close(timeout)
-        except Exception:
-            logger.exception("Traffical close failed")
+        except Exception as error:
+            self._reporter.side_effect_error("close", error)
+
+    def handle_fork(self) -> None:
+        """Opens a fresh resolve client in a forked child (server mode).
+
+        The inherited client shares its connections with the parent process,
+        so it is abandoned without being closed.
+        """
+        if self._resolve_client is not None:
+            self._resolve_client = httpx.Client(
+                timeout=self._options.resolve_timeout_seconds, transport=self._options.transport
+            )
 
     def __enter__(self) -> TrafficalClient:
         return self
@@ -600,28 +717,25 @@ class TrafficalClient:
         if self._poller is not None:
             self._poller.ensure_alive()
 
+    def _contain(self, tag: str, error: Exception) -> None:
+        self._reporter.resolution_error(tag, error, expected=isinstance(error, ResolveRequestError))
+
     def _post_resolve(
         self, context: Context, defaults: Mapping[str, ParameterValue]
-    ) -> Mapping[str, Any] | None:
-        assert self._resolve_client is not None
+    ) -> Mapping[str, Any]:
+        client = self._resolve_client
+        if client is None:
+            raise ResolveRequestError("resolve client is not available")
         url = f"{self._options.base_url.rstrip('/')}{RESOLVE_PATH}"
         try:
-            response = self._resolve_client.post(
+            response = client.post(
                 url,
                 json=resolve_request_body(context, self._options.env, defaults),
                 headers=resolve_headers(self._options),
             )
         except httpx.HTTPError as exc:
-            logger.warning("Traffical resolve request failed: %s", exc)
-            return None
-        if not response.is_success:
-            logger.warning("Traffical resolve returned HTTP %s", response.status_code)
-            return None
-        data = response.json()
-        if not isinstance(data, Mapping):
-            logger.warning("Traffical resolve returned a non-object payload")
-            return None
-        return data
+            raise ResolveRequestError(f"resolve request failed: {type(exc).__name__}") from exc
+        return parse_resolve_response(response)
 
     def _track_decision(
         self, decision: Decision, requested_parameters: list[str], latency_ms: int

@@ -47,8 +47,14 @@ class EventQueue:
                 self._dropped += 1
 
     def handle_fork(self) -> None:
-        """Re-arms the lock in a forked child (an inherited lock may be held)."""
+        """Re-arms the lock in a forked child and empties the queue.
+
+        An inherited lock may be held by a thread that does not exist in the
+        child. The queued events belong to the parent process, which still
+        delivers them.
+        """
         self._lock = threading.Lock()
+        self._items = deque()
 
     def __len__(self) -> int:
         with self._lock:

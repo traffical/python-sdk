@@ -9,6 +9,7 @@ they restart lazily.
 
 from __future__ import annotations
 
+import contextlib
 import os
 import threading
 import weakref
@@ -28,7 +29,9 @@ def _after_in_child() -> None:
     global _registry_lock
     _registry_lock = threading.Lock()
     for member in list(_registry):
-        member.handle_fork()
+        # One member failing must not leave the others with inherited locks.
+        with contextlib.suppress(Exception):
+            member.handle_fork()
 
 
 def register_fork_aware(member: ForkAware) -> None:
