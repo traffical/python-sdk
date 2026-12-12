@@ -167,7 +167,16 @@ client = TrafficalClient(
 The logger fires on every `decide()` (type `"decision"`) and `track_exposure()` (type `"exposure"`),
 independent of `track_decisions`, decision deduplication, and `disable_cloud_events`. Entries are
 deduplicated per `unit:policy:allocation:type` with a 1-hour TTL; set
-`deduplicate_assignment_logger=False` to receive every row.
+`deduplicate_assignment_logger=False` to receive every row. The dedup cache
+lives in the process. With several workers or pods the same unit can produce
+one row per process within the TTL, so deduplicate downstream on
+`assignment_id` if you need exactly one.
+
+`assignment_id` is derived from the decision, the layer, the policy and the
+row type. The same row carries the same id every time it is produced, whether
+it reached you through `assignment_logger` or through `assignment_entries()`.
+`entry.unit_key_field` names the context field the unit key was read from, for
+example `"userId"`. It is on the entry, not in `to_row()`.
 
 `AssignmentLogEntry.to_row()` maps the entry onto a flat, warehouse-friendly
 snake_case row. Two field names are deliberately renamed for the warehouse
@@ -205,11 +214,24 @@ client.close()
 sink.close()  # delivers what is still queued
 ```
 
+The handler gets full batches of `batch_size` rows. Rows that do not fill a
+batch go out once per `flush_interval_seconds`, so under steady load the number
+of handler calls is close to rows divided by `batch_size`.
+
 When the queue is full (`max_queue_size`, default 10,000) the oldest row is
 dropped and counted in `sink.dropped_count`. A handler that raises loses its
 batch, counted in `sink.failed_count` and reported through the sink's own
 `on_error`. Retries are the handler's job. The sink is fork-aware like the
 client, and it works for `event_logger` too.
+
+The sink keeps its own counters (`dropped_count`, `failed_count`,
+`delivered_count`, `queue_size`). They are not part of
+`client.get_diagnostics()`, so a health check that should notice a failing
+destination has to read both.
+
+`sink.close(timeout)` starts no new handler call after the timeout, but it
+does not interrupt one that is running. Give the handler its own timeout, and
+count it into the time your process has for shutting down.
 
 ### Sending the rows from another service
 
@@ -228,7 +250,9 @@ return {
 `assignment_entries(decision)` returns one entry per matched layer. It applies
 no deduplication and does not call `assignment_logger`. Pass `"exposure"` as
 the second argument for exposure rows. The receiver forwards each row to your
-pipeline unchanged.
+pipeline unchanged. Calling it again for the same decision returns rows with
+the same `assignment_id`, so a retried response does not create new rows
+downstream if the receiver deduplicates on that id.
 
 ## Full events through your own pipeline
 
@@ -291,7 +315,8 @@ d.last_error                          # ErrorInfo(tag, name, message) of the lat
 logger and passed to the optional `on_error(tag, error)` callback. Both are
 rate limited: a failure that repeats on every request produces one report per
 five minutes, with a count of the repeats in between. Use `on_error` to forward
-contained errors to your error tracker:
+contained errors to your error tracker. If you forward them to a logger
+instead, each error shows up twice, because the SDK already logs it:
 
 ```python
 options = TrafficalClientOptions(
@@ -323,8 +348,10 @@ that bundle instead of your defaults:
 TrafficalClientOptions(..., config_cache_path="/var/cache/myapp/traffical-bundle.json")
 ```
 
-The cache is read once at construction and takes precedence over
-`local_config`, because it is newer. Each successful fetch replaces the file
+The cache applies to the built-in HTTP source. With a custom `config_source`
+the option is ignored: the file is neither read nor written. The cache is read
+once at construction and takes precedence over `local_config`, because it is
+newer. Each successful fetch replaces the file
 through a rename, so processes that share the path never read a partial file.
 A cache file that does not validate is deleted and counted in
 `rejected_bundles`. A path that cannot be written is reported through
@@ -344,7 +371,7 @@ them:
 
 | Option | Default | Suggested for a busy server | Why |
 |--------|---------|-----------------------------|-----|
-| `dedup_max_entries` | `10000` | about the number of distinct units a process serves per hour | A full cache evicts its oldest entry, and that unit's next decision is logged again |
+| `dedup_max_entries` | `10000` | distinct units a process serves per hour, times the policies a unit matches, times 2 if you call `track_exposure()` | The assignment-logger cache holds one entry per unit, policy and row type. A full cache evicts its oldest entry, and that row is logged again |
 | `batch_size` | `10` | `200` to `1000` | One request carries up to 1,000 events. Larger values are capped at 1,000 |
 | `max_event_queue_size` | `1000` | `10000` or more | A full queue drops its oldest event (`events_dropped`) |
 
