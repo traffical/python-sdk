@@ -84,6 +84,12 @@ client.close()  # flushes pending events; also usable as a context manager
 
 `TrafficalClient` supports `with`-statement usage; `close()` is idempotent and flushes the event queue.
 
+Every tracked event needs a unit key to be attributed. `track()` takes it from
+the decision named by `decision_id` while that decision is among the last
+1,000 the client made. In any other case pass `unit_key=...` yourself, for
+example when the conversion is tracked by a different process than the one
+that decided.
+
 ## Async quick start
 
 `AsyncTrafficalClient` has the same surface with awaitable `get_params` / `decide` / `flush_events` /
@@ -178,6 +184,78 @@ The logger runs inline on the thread that called `decide()` or
 instead of making a network call per row. An exception raised by the logger is
 contained and counted in `get_diagnostics().dropped_assignment_logs`.
 
+### Batching rows off the request path
+
+`BatchingSink` is a logger that only appends to a bounded in-memory queue. A
+daemon thread hands the queued rows to your handler in batches, so a slow
+destination never adds latency to a request:
+
+```python
+from traffical import AssignmentLogEntry, BatchingSink
+
+
+def send(entries: list[AssignmentLogEntry]) -> None:
+    my_pipeline.write([entry.to_row() for entry in entries])
+
+
+sink = BatchingSink(send, batch_size=200, flush_interval_seconds=1.0)
+client = TrafficalClient(TrafficalClientOptions(..., assignment_logger=sink))
+...
+client.close()
+sink.close()  # delivers what is still queued
+```
+
+When the queue is full (`max_queue_size`, default 10,000) the oldest row is
+dropped and counted in `sink.dropped_count`. A handler that raises loses its
+batch, counted in `sink.failed_count` and reported through the sink's own
+`on_error`. Retries are the handler's job. The sink is fork-aware like the
+client, and it works for `event_logger` too.
+
+### Sending the rows from another service
+
+When the process that decides is not the one that reports, take the rows with
+`assignment_entries()` and carry them yourself, for example in your API
+response:
+
+```python
+decision = client.decide(context, defaults)
+return {
+    "items": rank(decision.assignments),
+    "assignments": [entry.to_row() for entry in client.assignment_entries(decision)],
+}
+```
+
+`assignment_entries(decision)` returns one entry per matched layer. It applies
+no deduplication and does not call `assignment_logger`. Pass `"exposure"` as
+the second argument for exposure rows. The receiver forwards each row to your
+pipeline unchanged.
+
+## Full events through your own pipeline
+
+`event_logger` receives every event the SDK builds, in the shape the SDK sends
+to Traffical: `decision`, `exposure` and `track` events as plain dicts. Use it
+when your pipeline should carry the complete event stream, not only the
+assignment rows:
+
+```python
+from traffical import Event
+
+
+def forward(event: Event) -> None:
+    my_pipeline.send(event["type"], event)
+
+
+client = TrafficalClient(
+    TrafficalClientOptions(..., event_logger=forward, disable_cloud_events=True)
+)
+```
+
+The logger sees the same events that cloud delivery sends, after decision and
+exposure deduplication, and it keeps working with `disable_cloud_events=True`.
+Each call gets its own copy in which non-finite numbers are already `None`, so
+the dict serializes to strict JSON. It runs inline like `assignment_logger`.
+An exception is contained and counted in `get_diagnostics().dropped_event_logs`.
+
 ## Error handling and diagnostics
 
 No public method raises into your code. When something fails, the SDK returns
@@ -202,6 +280,7 @@ d.config_version                      # version of the bundle in use
 d.consecutive_config_fetch_failures   # > 0: config refresh is failing, values may be stale
 d.resolution_errors                   # decide()/get_params() calls that fell back to defaults
 d.dropped_assignment_logs             # assignment_logger calls that raised
+d.dropped_event_logs                  # event_logger calls that raised
 d.rejected_bundles                    # bundles that failed validation and were discarded
 d.events_dropped, d.events_rejected   # queue overflow / refused or unserializable events
 d.event_delivery_disabled             # the API key was rejected for event delivery
@@ -234,6 +313,52 @@ returns `False` instead of blocking when the config cannot be fetched. With a
 timeout it keeps waiting for a bundle until the timeout elapses. Either way the
 client keeps retrying in the background and serves your defaults meanwhile.
 
+### Config cache and on-demand refresh
+
+Set `config_cache_path` to keep the last fetched bundle in a file. A process
+that starts while the config endpoint is unreachable then resolves against
+that bundle instead of your defaults:
+
+```python
+TrafficalClientOptions(..., config_cache_path="/var/cache/myapp/traffical-bundle.json")
+```
+
+The cache is read once at construction and takes precedence over
+`local_config`, because it is newer. Each successful fetch replaces the file
+through a rename, so processes that share the path never read a partial file.
+A cache file that does not validate is deleted and counted in
+`rejected_bundles`. A path that cannot be written is reported through
+`on_error` and the fetched bundle is used all the same. Point the path at
+storage that survives a restart of the process. A container's own filesystem
+does not survive a replaced container, a mounted volume does.
+
+`refresh_config()` fetches the config now instead of at the next interval. It
+returns `True` when the fetch succeeded, which includes "nothing changed". On
+failure the held bundle stays in use.
+
+## Sizing for a server process
+
+The defaults are the same across all Traffical SDKs and suit a single user's
+device. A server process that decides for many units should raise three of
+them:
+
+| Option | Default | Suggested for a busy server | Why |
+|--------|---------|-----------------------------|-----|
+| `dedup_max_entries` | `10000` | about the number of distinct units a process serves per hour | A full cache evicts its oldest entry, and that unit's next decision is logged again |
+| `batch_size` | `10` | `200` to `1000` | One request carries up to 1,000 events. Larger values are capped at 1,000 |
+| `max_event_queue_size` | `1000` | `10000` or more | A full queue drops its oldest event (`events_dropped`) |
+
+`batch_size` and `max_event_queue_size` only matter when the SDK delivers
+events to Traffical. Each dedup entry costs roughly 200 bytes.
+
+## Shutdown
+
+`close()` delivers queued events and stops the background threads. It returns
+within `close_timeout_seconds` (default 10) even when the events endpoint does
+not answer. Events that could not be sent in that time are dropped. Pass
+`close(timeout=...)` to choose the budget per call, and keep it below the grace
+period your orchestrator gives a terminating process.
+
 ## Options reference
 
 `TrafficalClientOptions` is a frozen dataclass; construct it with keyword arguments.
@@ -251,7 +376,7 @@ client keeps retrying in the background and serves your defaults meanwhile.
 | `decision_dedup_ttl_seconds` | `3600.0` | Decision-event dedup window (seconds) |
 | `deduplicate_exposures` | `True` | Session-dedup exposures per unit/policy/allocation |
 | `exposure_session_ttl_seconds` | `1800.0` | Exposure session-dedup window (seconds; 30 min) |
-| `batch_size` | `10` | Auto-flush threshold |
+| `batch_size` | `10` | Auto-flush threshold; at most 1,000 events go into one request |
 | `flush_interval_seconds` | `30.0` | Background flush interval (seconds) |
 | `max_event_queue_size` | `1000` | Bounded event queue; overflow drops oldest |
 | `event_max_retries` | `3` | Delivery retries per batch |
@@ -262,6 +387,10 @@ client keeps retrying in the background and serves your defaults meanwhile.
 | `config_source` | `None` | Custom bundle source (`FileConfigSource`, `InlineConfigSource`, `CallableConfigSource`, or your own) |
 | `transport`, `async_transport` | `None` | httpx transport seams (e.g. `MockTransport` in tests) |
 | `on_error` | `None` | `(tag, error) -> None`, called for contained errors at a bounded rate |
+| `event_logger` | `None` | `(event: dict) -> None`, called with every decision, exposure and track event |
+| `dedup_max_entries` | `10000` | Capacity of each dedup cache (decisions, exposures, assignment logger) |
+| `config_cache_path` | `None` | File that keeps the last fetched bundle for the next start |
+| `close_timeout_seconds` | `10.0` | Upper bound for `close()` when called without a timeout |
 
 ## Fork safety (gunicorn, celery, …)
 

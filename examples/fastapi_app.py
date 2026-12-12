@@ -19,6 +19,11 @@ Notes:
   (os.register_at_fork), so a module-level client is fine too.
 - wait_for_ready() returns False when no bundle could be loaded. The app still
   starts and serves the defaults passed to decide(); /healthz shows the state.
+- Assignment rows go through a BatchingSink, so the request only appends to a
+  queue. Replace write_rows() with a call to your own pipeline. The response
+  also carries the rows, for the case where the caller reports them instead.
+- close() is bounded by close_timeout_seconds; keep that below the grace period
+  a terminating process gets.
 - This demo runs offline against a local bundle file; in production drop
   config_source/disable_cloud_events and use your real api_key.
 """
@@ -32,7 +37,7 @@ from pathlib import Path
 
 from fastapi import FastAPI, Request
 
-from traffical import TrafficalClient, TrafficalClientOptions
+from traffical import AssignmentLogEntry, BatchingSink, TrafficalClient, TrafficalClientOptions
 from traffical.config import FileConfigSource
 
 
@@ -42,8 +47,15 @@ def bundle_path() -> Path:
     return root / "test-vectors" / "fixtures" / "bundle_basic.json"
 
 
+def write_rows(entries: list[AssignmentLogEntry]) -> None:
+    """Runs on the sink's thread, never on a request. Send the batch to your pipeline here."""
+    for entry in entries:
+        print(entry.to_row())
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+    sink: BatchingSink[AssignmentLogEntry] = BatchingSink(write_rows, batch_size=200)
     client = TrafficalClient(
         TrafficalClientOptions(
             api_key="sk_example",
@@ -52,6 +64,9 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             org_id="org_test",
             config_source=FileConfigSource(bundle_path()),
             disable_cloud_events=True,
+            assignment_logger=sink,
+            dedup_max_entries=200_000,
+            close_timeout_seconds=5.0,
         )
     )
     client.wait_for_ready(timeout=5.0)
@@ -60,6 +75,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         yield
     finally:
         client.close()  # flushes pending events
+        sink.close()  # delivers the rows that are still queued
 
 
 app = FastAPI(lifespan=lifespan)
@@ -78,6 +94,7 @@ async def checkout(request: Request, user_id: str) -> dict[str, object]:
         "decision_id": decision.decision_id,
         "params": decision.assignments,
         "reason": decision.metadata.reason,
+        "assignments": [entry.to_row() for entry in client.assignment_entries(decision)],
     }
 
 
@@ -91,4 +108,5 @@ async def healthz(request: Request) -> dict[str, object]:
         "consecutive_config_fetch_failures": diagnostics.consecutive_config_fetch_failures,
         "resolution_errors": diagnostics.resolution_errors,
         "dropped_assignment_logs": diagnostics.dropped_assignment_logs,
+        "dropped_event_logs": diagnostics.dropped_event_logs,
     }

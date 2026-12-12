@@ -63,17 +63,24 @@ Spec changes go through the sdk-spec repository first.
 - Full type annotations; `mypy --strict` clean.
 - PEP 8 / snake_case public API; the surface mirrors the JS and PHP SDKs
   (`get_params`, `decide`, `track_exposure`, `track`, `flush_events`, `close`, `wait_for_ready`,
-  `get_diagnostics`).
+  `refresh_config`, `get_diagnostics`, `assignment_entries`).
 - No comments that narrate the obvious.
 - Fail-open: public client methods must never raise into application code; defaults win on errors.
 - A contained error goes through `ErrorReporter` (`src/traffical/diagnostics.py`), which counts it and
   rate limits the log line and the `on_error` callback. Do not call `logger.exception` on a request path.
 - Numbers read from a bundle, a response or the application's context go through
   `src/traffical/engine/limits.py` before they reach arithmetic.
+- Application callbacks (`assignment_logger`, `event_logger`, `on_error`) run inline on a request
+  thread. Call them inside a `try` that reports through `ErrorReporter`, and hand them copies, never
+  objects the SDK keeps using.
+- Defaults that the sdk-spec design contract fixes (batch size, intervals, timeouts) stay as they are.
+  Server sizing goes through options and the README, not through different defaults.
 
 ## Pull request process
 
-1. Ensure `uv run pytest`, `uv run mypy src/traffical`, and `uv run ruff check` pass.
+1. Ensure `uv run pytest`, `uv run mypy src/ tests/`, `uv run ruff check .` and
+   `uv run ruff format --check .` pass. CI also fails when branch coverage drops below 90%
+   (`uv run --with pytest-cov pytest --cov=traffical --cov-branch --cov-fail-under=90`).
 2. Update README/examples if the public surface changed.
 3. New behavior needs tests; cross-SDK behavior needs a pointer to the matching JS/PHP reference or
    sdk-spec section in the PR description.
