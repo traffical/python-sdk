@@ -169,14 +169,20 @@ independent of `track_decisions`, decision deduplication, and `disable_cloud_eve
 deduplicated per `unit:policy:allocation:type` with a 1-hour TTL; set
 `deduplicate_assignment_logger=False` to receive every row. The dedup cache
 lives in the process. With several workers or pods the same unit can produce
-one row per process within the TTL, so deduplicate downstream on
-`assignment_id` if you need exactly one.
+one row per process within the TTL. If you need one row per unit, deduplicate
+downstream on `unit_key`, `policy_id` and `type`.
 
-`assignment_id` is derived from the decision, the layer, the policy and the
-row type. The same row carries the same id every time it is produced, whether
-it reached you through `assignment_logger` or through `assignment_entries()`.
+`assignment_id` identifies a row of one decision. It is derived from the
+decision, the layer, the policy and the row type, so that row carries the same
+id every time it is produced, whether it reached you through
+`assignment_logger` or through `assignment_entries()`. Use it to drop a row
+that was delivered twice. It does not join rows across decisions: two
+decisions for the same unit, in one process or in two, have different ids.
+
 `entry.unit_key_field` names the context field the unit key was read from, for
-example `"userId"`. It is on the entry, not in `to_row()`.
+example `"userId"`. It is on the entry, not in `to_row()`, and it is `None` in
+server evaluation mode. If the receiver of your rows needs it, add it to what
+you send.
 
 `AssignmentLogEntry.to_row()` maps the entry onto a flat, warehouse-friendly
 snake_case row. Two field names are deliberately renamed for the warehouse
@@ -252,7 +258,8 @@ no deduplication and does not call `assignment_logger`. Pass `"exposure"` as
 the second argument for exposure rows. The receiver forwards each row to your
 pipeline unchanged. Calling it again for the same decision returns rows with
 the same `assignment_id`, so a retried response does not create new rows
-downstream if the receiver deduplicates on that id.
+downstream if the receiver deduplicates on that id. A new request makes a new
+decision and with it new ids.
 
 ## Full events through your own pipeline
 
