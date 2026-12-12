@@ -185,9 +185,7 @@ class AsyncEventPipeline:
             return
         if self._flusher is None or self._flusher.disabled:
             return
-        with contextlib.suppress(RuntimeError):
-            self._flusher.start()
-        self._flusher.notify(self._queue.push(event))
+        self._flusher.signal(self._queue.push(event))
 
     async def flush(self, timeout: float | None = None) -> bool:
         if self._flusher is None:

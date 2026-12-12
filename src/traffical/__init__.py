@@ -24,7 +24,9 @@ from traffical.events.assignments import (
     AssignmentLogger,
     AssignmentType,
 )
+from traffical.events.queue import Event, EventLogger
 from traffical.options import SDK_VERSION, EvaluationMode, TrafficalClientOptions
+from traffical.sinks import BatchingSink
 
 __version__ = SDK_VERSION
 
@@ -33,6 +35,7 @@ __all__ = [
     "AssignmentLogger",
     "AssignmentType",
     "AsyncTrafficalClient",
+    "BatchingSink",
     "ConfigBundle",
     "ConfigSourceError",
     "Context",
@@ -43,6 +46,8 @@ __all__ = [
     "ErrorCallback",
     "ErrorInfo",
     "EvaluationMode",
+    "Event",
+    "EventLogger",
     "LayerMetadata",
     "ParameterValue",
     "TrafficalClient",

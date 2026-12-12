@@ -99,6 +99,7 @@ class _PollerCore:
         self.rng: Callable[[], float] = rng if rng is not None else random.random
         self.consecutive_failures = 0
         self.suggested_interval: float | None = None
+        self.stopping = False
 
     def record_result(self, result: FetchResult) -> None:
         """Applies a successful fetch to the store and captures any refresh hint."""
@@ -122,7 +123,9 @@ class _PollerCore:
         """Counts and reports a failed fetch; the store keeps its last-good bundle."""
         self.consecutive_failures += 1
         self.store.mark_attempted()
-        if self.reporter is not None:
+        # A fetch that fails while the poller is shutting down was interrupted
+        # by the shutdown and is not worth a report.
+        if self.reporter is not None and not self.stopping:
             self.reporter.config_fetch_failed(
                 error, bundle_rejected=isinstance(error, InvalidBundleError)
             )
@@ -144,15 +147,19 @@ class _PollerCore:
             self.backoff_max,
         )
 
-    def poll_once(self) -> float:
-        """Performs one fetch and returns the delay until the next poll."""
+    def poll(self) -> tuple[bool, float]:
+        """Performs one fetch: (whether it succeeded, delay until the next poll)."""
         try:
             result = self.source.fetch()
             self.record_result(result)
         except Exception as error:
             self.record_failure(error)
-            return self.backoff_delay()
-        return self.next_delay()
+            return False, self.backoff_delay()
+        return True, self.next_delay()
+
+    def poll_once(self) -> float:
+        """Performs one fetch and returns the delay until the next poll."""
+        return self.poll()[1]
 
 
 class ConfigPoller:
@@ -184,6 +191,7 @@ class ConfigPoller:
         )
         self._stop_event = threading.Event()
         self._state_lock = threading.Lock()
+        self._poll_lock = threading.Lock()
         self._thread: threading.Thread | None = None
         self._started = False
         self._dead = False
@@ -213,6 +221,7 @@ class ConfigPoller:
         _register_poller(self)
 
     def stop(self, timeout: float | None = None) -> None:
+        self._core.stopping = True
         self._stop_event.set()
         thread = self._thread
         if thread is not None and thread is not threading.current_thread():
@@ -226,6 +235,7 @@ class ConfigPoller:
         """Fork hook: re-arms inherited locks (which may be held) and marks dead."""
         stopped = self._stop_event.is_set()
         self._state_lock = threading.Lock()
+        self._poll_lock = threading.Lock()
         self._stop_event = threading.Event()
         if stopped:
             self._stop_event.set()
@@ -241,13 +251,23 @@ class ConfigPoller:
 
     def poll_once(self) -> float:
         """Runs a single poll step synchronously; returns the next delay."""
-        return self._core.poll_once()
+        with self._poll_lock:
+            return self._core.poll_once()
+
+    def refresh(self) -> bool:
+        """Fetches now, on the calling thread; True when the fetch succeeded.
+
+        Serialized with the background loop, so a refresh and a scheduled
+        poll never fetch at the same time.
+        """
+        with self._poll_lock:
+            return self._core.poll()[0]
 
     def _run(self) -> None:
         stop_event = self._stop_event
         while not stop_event.is_set():
             try:
-                delay = self._core.poll_once()
+                delay = self.poll_once()
             except Exception:
                 # poll_once contains its own failures; this keeps the thread
                 # alive if the reporting path itself fails.
@@ -284,6 +304,7 @@ class AsyncConfigPoller:
             reporter=reporter,
         )
         self._task: asyncio.Task[None] | None = None
+        self._poll_lock = asyncio.Lock()
         self._started = False
         self._stopped = False
 
@@ -305,6 +326,7 @@ class AsyncConfigPoller:
         self._task = asyncio.get_running_loop().create_task(self._run())
 
     async def stop(self) -> None:
+        self._core.stopping = True
         self._stopped = True
         task = self._task
         self._task = None
@@ -319,15 +341,24 @@ class AsyncConfigPoller:
         if self._task is None or self._task.done():
             self.start()
 
+    async def poll(self) -> tuple[bool, float]:
+        """Runs a single poll step: (whether it succeeded, the next delay)."""
+        async with self._poll_lock:
+            try:
+                result = await asyncio.to_thread(self._core.source.fetch)
+                self._core.record_result(result)
+            except Exception as error:
+                self._core.record_failure(error)
+                return False, self._core.backoff_delay()
+            return True, self._core.next_delay()
+
     async def poll_once(self) -> float:
         """Runs a single poll step; returns the next delay."""
-        try:
-            result = await asyncio.to_thread(self._core.source.fetch)
-            self._core.record_result(result)
-        except Exception as error:
-            self._core.record_failure(error)
-            return self._core.backoff_delay()
-        return self._core.next_delay()
+        return (await self.poll())[1]
+
+    async def refresh(self) -> bool:
+        """Fetches now; True when the fetch succeeded."""
+        return (await self.poll())[0]
 
     async def _run(self) -> None:
         while True:

@@ -19,6 +19,8 @@ import asyncio
 import contextlib
 import json
 import logging
+import math
+import numbers
 import threading
 import time
 from collections.abc import Sequence
@@ -31,18 +33,35 @@ from traffical.events.jsonsafe import json_safe
 from traffical.events.queue import Event, EventQueue
 
 DEFAULT_BATCH_SIZE = 10
+MAX_BATCH_SIZE = 1000  # the events endpoint rejects a larger batch
 DEFAULT_FLUSH_INTERVAL = 30.0
 DEFAULT_MAX_RETRIES = 3
 DEFAULT_BACKOFF_BASE = 0.5
 DEFAULT_REQUEST_TIMEOUT = 10.0
+MIN_ATTEMPT_TIMEOUT = 0.05
 
 EVENTS_BATCH_PATH = "/v1/events/batch"
 
 logger = logging.getLogger("traffical.events")
 
 
+def _json_default(value: object) -> object:
+    """Encodes a value the json module does not know.
+
+    Numeric scalars from numeric libraries (anything registered as an integer
+    or a real number) are written as numbers, a non-finite one as null.
+    Everything else is written as its string form.
+    """
+    if isinstance(value, numbers.Integral):
+        return int(value)
+    if isinstance(value, numbers.Real):
+        number = float(value)
+        return number if math.isfinite(number) else None
+    return str(value)
+
+
 def _dumps(payload: object) -> str:
-    return json.dumps(payload, separators=(",", ":"), default=str, allow_nan=False)
+    return json.dumps(payload, separators=(",", ":"), default=_json_default, allow_nan=False)
 
 
 def encode_batch(events: Sequence[Event]) -> bytes:
@@ -151,7 +170,7 @@ class EventFlusher:
         self._queue = queue
         self._url = events_batch_url(base_url)
         self._api_key = api_key
-        self._batch_size = batch_size
+        self._batch_size = max(1, min(batch_size, MAX_BATCH_SIZE))
         self._flush_interval = flush_interval
         self._max_retries = max_retries
         self._backoff_base = backoff_base
@@ -232,12 +251,18 @@ class EventFlusher:
             self._flush_lock.release()
 
     def close(self, timeout: float | None = None) -> bool:
-        """Flushes, then stops the background thread and closes the HTTP client."""
+        """Flushes, then stops the background thread and closes the HTTP client.
+
+        ``timeout`` bounds the whole call, not each of its steps.
+        """
+        deadline = None if timeout is None else time.monotonic() + timeout
         ok = self.flush(timeout)
         self._stop.set()
         self._wake.set()
         if self._thread is not None:
-            self._thread.join(timeout=5.0 if timeout is None else timeout)
+            self._thread.join(
+                timeout=5.0 if deadline is None else max(0.0, deadline - time.monotonic())
+            )
             self._thread = None
         self._client.close()
         return ok
@@ -281,7 +306,12 @@ class EventFlusher:
                 if self._stop.wait(timeout=delay):
                     break
             try:
-                response = self._client.post(self._url, content=content, headers=headers)
+                response = self._client.post(
+                    self._url,
+                    content=content,
+                    headers=headers,
+                    timeout=self._attempt_timeout(deadline),
+                )
             except httpx.HTTPError as exc:
                 logger.debug("Traffical event batch attempt %d failed: %s", attempt + 1, exc)
                 continue
@@ -298,6 +328,13 @@ class EventFlusher:
         self._queue.requeue_front(batch)
         self._log.requeued(self._max_retries + 1, len(batch))
         return False
+
+    def _attempt_timeout(self, deadline: float | None) -> float:
+        """The request timeout, shortened so an attempt cannot outlive the deadline."""
+        if deadline is None:
+            return self._request_timeout
+        remaining = deadline - time.monotonic()
+        return max(min(self._request_timeout, remaining), MIN_ATTEMPT_TIMEOUT)
 
     def _disable(self, in_flight: int) -> None:
         if self._disabled:
@@ -329,7 +366,7 @@ class AsyncEventFlusher:
         self._queue = queue
         self._url = events_batch_url(base_url)
         self._api_key = api_key
-        self._batch_size = batch_size
+        self._batch_size = max(1, min(batch_size, MAX_BATCH_SIZE))
         self._flush_interval = flush_interval
         self._max_retries = max_retries
         self._backoff_base = backoff_base
@@ -337,6 +374,8 @@ class AsyncEventFlusher:
         self._client = httpx.AsyncClient(transport=transport, timeout=request_timeout)
         self._wake: asyncio.Event = asyncio.Event()
         self._flush_lock: asyncio.Lock = asyncio.Lock()
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._loop_thread: int | None = None
         self._task: asyncio.Task[None] | None = None
         self._stopped = False
         self._disabled = False
@@ -354,11 +393,35 @@ class AsyncEventFlusher:
             return
         if self._task is not None and not self._task.done():
             return
-        self._task = asyncio.get_running_loop().create_task(self._run())
+        loop = asyncio.get_running_loop()
+        self._loop = loop
+        self._loop_thread = threading.get_ident()
+        self._task = loop.create_task(self._run())
 
     def notify(self, queue_length: int) -> None:
         if queue_length >= self._batch_size:
             self._wake.set()
+
+    def signal(self, queue_length: int) -> None:
+        """Starts the task if needed and wakes it at the batch size; safe from any thread.
+
+        Called from the event loop's own thread this acts directly. From any
+        other thread it hands over to the loop, because asyncio primitives
+        must not be touched from outside it. Before the first start, with no
+        running loop, the event simply waits in the queue.
+        """
+        loop = self._loop
+        if loop is not None and threading.get_ident() != self._loop_thread:
+            if not loop.is_closed():
+                with contextlib.suppress(RuntimeError):
+                    loop.call_soon_threadsafe(self._signal_in_loop, queue_length)
+            return
+        with contextlib.suppress(RuntimeError):
+            self._signal_in_loop(queue_length)
+
+    def _signal_in_loop(self, queue_length: int) -> None:
+        self.start()
+        self.notify(queue_length)
 
     async def flush(self, timeout: float | None = None) -> bool:
         if timeout is None:

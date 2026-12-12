@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import threading
 from collections import deque
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from typing import Any
 
 Event = dict[str, Any]
+EventLogger = Callable[[Event], None]
 
 DEFAULT_MAX_QUEUE_SIZE = 1000
 

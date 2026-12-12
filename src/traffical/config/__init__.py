@@ -9,6 +9,7 @@ from traffical.config.readiness import (
 )
 from traffical.config.source import (
     DEFAULT_BASE_URL,
+    BundleFileCache,
     CallableConfigSource,
     ConfigSource,
     ConfigSourceError,
@@ -23,6 +24,7 @@ __all__ = [
     "DEFAULT_BASE_URL",
     "AsyncBundleStore",
     "AsyncConfigPoller",
+    "BundleFileCache",
     "BundleSink",
     "BundleStore",
     "CallableConfigSource",

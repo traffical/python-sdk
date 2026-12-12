@@ -9,6 +9,8 @@ rate to the "traffical" logger and to ``on_error``, and visible through
 from __future__ import annotations
 
 import dataclasses
+import math
+import numbers
 import threading
 import time
 from collections import OrderedDict
@@ -22,7 +24,13 @@ import httpx
 from traffical._fork import register_fork_aware
 from traffical.config.poller import DEFAULT_INTERVAL_SECONDS, ConfigPoller
 from traffical.config.readiness import BundleStore
-from traffical.config.source import ConfigSource, HTTPConfigSource, coerce_bundle
+from traffical.config.source import (
+    BundleFileCache,
+    ConfigSource,
+    HTTPConfigSource,
+    InvalidBundleError,
+    coerce_bundle,
+)
 from traffical.diagnostics import Diagnostics, ErrorReporter
 from traffical.engine.ids import new_decision_id, new_exposure_id, new_track_event_id
 from traffical.engine.limits import exact_int, finite_number
@@ -37,19 +45,21 @@ from traffical.engine.types import (
     LayerMetadata,
     ParameterValue,
 )
-from traffical.events.assignments import AssignmentLogEmitter
+from traffical.events.assignments import AssignmentLogEmitter, AssignmentLogEntry, AssignmentType
 from traffical.events.dedup import (
     DecisionDeduplicator,
     decision_dedup_key,
     exposure_dedup_key,
     hash_assignments,
 )
+from traffical.events.jsonsafe import json_safe
 from traffical.events.logger import AsyncEventPipeline, EventPipeline
 from traffical.events.queue import Event
 from traffical.options import SDK_NAME, SDK_VERSION, TrafficalClientOptions
 
 RESOLVE_PATH = "/v1/resolve"
 DECISION_CACHE_MAX_SIZE = 1000
+POLLER_JOIN_SECONDS = 1.0
 
 
 class ResolveRequestError(Exception):
@@ -176,6 +186,58 @@ def parse_resolve_response(response: httpx.Response) -> Mapping[str, Any]:
     if not isinstance(data, Mapping):
         raise ResolveRequestError("resolve returned a non-object payload")
     return data
+
+
+def bundle_cache(options: TrafficalClientOptions) -> BundleFileCache | None:
+    """The file cache for fetched bundles, when one is configured (bundle mode only)."""
+    if options.config_cache_path is None or options.evaluation_mode != "bundle":
+        return None
+    return BundleFileCache(options.config_cache_path)
+
+
+def initial_bundle(
+    options: TrafficalClientOptions, reporter: ErrorReporter, cache: BundleFileCache | None
+) -> ConfigBundle | None:
+    """The bundle a client starts with: the cached one, else ``local_config``.
+
+    The cache holds the last bundle this deployment fetched, which is newer
+    than a bundle baked in at build time.
+    """
+    local = load_local_config(options, reporter)
+    if cache is None:
+        return local
+    try:
+        cached = cache.load()
+    except InvalidBundleError as error:
+        reporter.bundle_rejected("config.cache", error)
+        return local
+    except Exception as error:
+        reporter.side_effect_error("config.cache", error)
+        return local
+    return cached if cached is not None else local
+
+
+def plain_context(context: Context) -> Context:
+    """``context`` with numeric scalars from numeric libraries as plain int/float.
+
+    Resolution compares and hashes plain Python values. A value such as a
+    fixed-width integer or a 32-bit float is not one, so it is converted here.
+    The mapping is copied only when something has to change.
+    """
+    converted: dict[str, Any] | None = None
+    for key, value in context.items():
+        if value is None or isinstance(value, str | int | float | list | dict | tuple):
+            continue
+        if isinstance(value, numbers.Integral):
+            plain: Any = int(value)
+        elif isinstance(value, numbers.Real):
+            plain = float(value)
+        else:
+            continue
+        if converted is None:
+            converted = dict(context)
+        converted[key] = plain
+    return context if converted is None else converted
 
 
 def load_local_config(
@@ -324,10 +386,20 @@ def build_decision_event(
 
 
 def _numeric(value: Any) -> float | int | None:
-    """A JSON number (int/float, excluding bool), else None."""
-    if isinstance(value, bool):
+    """A finite number as int/float, else None.
+
+    Accepts numeric scalars from numeric libraries as well as int and float.
+    Booleans and non-finite values are not metric values.
+    """
+    number = finite_number(value)
+    if number is not None:
+        return number
+    if isinstance(value, bool) or not isinstance(value, numbers.Real):
         return None
-    return value if isinstance(value, (int, float)) else None
+    if isinstance(value, numbers.Integral):
+        return int(value)
+    converted = float(value)
+    return converted if math.isfinite(converted) else None
 
 
 def _numeric_map(values: Mapping[str, Any] | None) -> dict[str, float | int] | None:
@@ -421,6 +493,14 @@ class DecisionCache:
         ]
         return rows or None
 
+    def unit_key(self, decision_id: str | None) -> str | None:
+        """The unit a cached decision was made for, or None."""
+        if not decision_id:
+            return None
+        with self._lock:
+            decision = self._decisions.get(decision_id)
+        return decision.metadata.unit_key_value or None if decision is not None else None
+
     def handle_fork(self) -> None:
         """Re-arms the lock in a forked child (an inherited lock may be held)."""
         self._lock = threading.Lock()
@@ -434,7 +514,8 @@ class TrafficalClient:
         self._closed = False
         self._reporter = ErrorReporter(options.on_error)
 
-        self._store = BundleStore(initial=load_local_config(options, self._reporter))
+        cache = bundle_cache(options)
+        self._store = BundleStore(initial=initial_bundle(options, self._reporter, cache))
 
         self._source: ConfigSource | None = None
         self._owns_source = False
@@ -452,6 +533,8 @@ class TrafficalClient:
                     base_url=options.base_url,
                     timeout=options.config_timeout_seconds,
                     transport=options.transport,
+                    cache=cache,
+                    on_cache_error=self._report_cache_error,
                 )
                 self._owns_source = True
             self._source = source
@@ -489,9 +572,15 @@ class TrafficalClient:
             disable_cloud_events=options.disable_cloud_events,
             reporter=self._reporter,
         )
-        self._decision_dedup = DecisionDeduplicator(ttl_seconds=options.decision_dedup_ttl_seconds)
+        self._decision_dedup = DecisionDeduplicator(
+            ttl_seconds=options.decision_dedup_ttl_seconds,
+            max_entries=options.dedup_max_entries,
+        )
         self._exposure_dedup = (
-            DecisionDeduplicator(ttl_seconds=options.exposure_session_ttl_seconds)
+            DecisionDeduplicator(
+                ttl_seconds=options.exposure_session_ttl_seconds,
+                max_entries=options.dedup_max_entries,
+            )
             if options.deduplicate_exposures
             else None
         )
@@ -505,7 +594,10 @@ class TrafficalClient:
             sdk_name=SDK_NAME,
             sdk_version=SDK_VERSION,
             reporter=self._reporter,
+            dedup_max_entries=options.dedup_max_entries,
         )
+        # Building an event is wasted work when nothing consumes it.
+        self._events_wanted = not options.disable_cloud_events or options.event_logger is not None
         register_fork_aware(self._reporter)
         register_fork_aware(self._store)
         register_fork_aware(self._decision_dedup)
@@ -555,12 +647,31 @@ class TrafficalClient:
             self._reporter.side_effect_error("wait_for_ready", error)
             return False
 
+    def refresh_config(self) -> bool:
+        """Fetches the config now, on the calling thread; True when the fetch succeeded.
+
+        A successful fetch either replaced the bundle or confirmed that the
+        held one is current. On failure the held bundle stays in use and the
+        background refresh carries on. Always True in server mode, which
+        holds no bundle.
+        """
+        try:
+            if self._closed:
+                return False
+            if self._poller is None:
+                return True
+            return self._poller.refresh()
+        except Exception as error:
+            self._reporter.side_effect_error("refresh_config", error)
+            return False
+
     def get_params(
         self, context: Context, defaults: Mapping[str, ParameterValue]
     ) -> dict[str, ParameterValue]:
         """Resolved values for exactly the keys in ``defaults`` (fail-open)."""
         try:
             self._ensure_alive()
+            context = plain_context(context)
             if self._options.evaluation_mode == "server":
                 data = self._post_resolve(context, defaults)
                 return overlay_assignments(defaults, data.get("assignments") or {})
@@ -575,6 +686,7 @@ class TrafficalClient:
         try:
             self._ensure_alive()
             start = time.monotonic()
+            context = plain_context(context)
             if self._options.evaluation_mode == "server":
                 decision = decision_from_resolve_response(
                     self._post_resolve(context, defaults), defaults
@@ -592,7 +704,7 @@ class TrafficalClient:
         except Exception as error:
             self._contain("decide", error)
             return fallback_decision(defaults, timestamp)
-        if self._options.track_decisions:
+        if self._options.track_decisions and self._events_wanted:
             try:
                 self._track_decision(decision, list(defaults), latency_ms)
             except Exception as error:
@@ -616,13 +728,32 @@ class TrafficalClient:
             self._reporter.side_effect_error(
                 "track_exposure.assignment_log", error, "assignment_log"
             )
+        if not self._events_wanted:
+            return
         try:
             layers = surviving_exposure_layers(decision, self._exposure_dedup)
             event = build_exposure_event(decision, self._options, utc_now_iso(), layers)
             if event is not None:
-                self._pipeline.emit(event)
+                self._dispatch(event)
         except Exception as error:
             self._reporter.side_effect_error("track_exposure", error)
+
+    def assignment_entries(
+        self, decision: Decision, entry_type: AssignmentType = "decision"
+    ) -> list[AssignmentLogEntry]:
+        """The assignment rows of a decision, one per matched layer.
+
+        Use this to carry the rows out of the process yourself, for example in
+        an API response whose receiver logs them. Nothing is deduplicated and
+        ``assignment_logger`` is not called. ``entry.to_row()`` gives the flat
+        row. Returns an empty list when the decision has no unit key or no
+        matched layer.
+        """
+        try:
+            return self._assignments.entries(decision, entry_type)
+        except Exception as error:
+            self._reporter.side_effect_error("assignment_entries", error)
+            return []
 
     def track(
         self,
@@ -643,8 +774,19 @@ class TrafficalClient:
         ``value``/``values`` carry primary and multi-objective numeric metrics;
         ``event_timestamp`` records the original time for delayed events;
         ``user_id``/``anonymous_id``/``session_id`` are optional identity fields.
+        Without ``unit_key`` the unit of the decision named by ``decision_id``
+        is used, when that decision is still cached.
         """
+        if not self._events_wanted:
+            return
         try:
+            unit_key = unit_key or self._decision_cache.unit_key(decision_id)
+            if not unit_key:
+                self._reporter.warn(
+                    "track",
+                    "event has no unit key and cannot be attributed; pass unit_key "
+                    "or the decision_id of a recent decision",
+                )
             event = build_track_event(
                 event_name,
                 self._options,
@@ -660,7 +802,7 @@ class TrafficalClient:
                 anonymous_id=anonymous_id,
                 session_id=session_id,
             )
-            self._pipeline.emit(event)
+            self._dispatch(event)
         except Exception as error:
             self._reporter.side_effect_error("track", error)
 
@@ -673,21 +815,33 @@ class TrafficalClient:
             return False
 
     def close(self, timeout: float | None = None) -> None:
-        """Flushes events and releases all background resources (idempotent)."""
+        """Flushes events and releases all background resources (idempotent).
+
+        The whole call takes at most ``timeout`` seconds, or
+        ``close_timeout_seconds`` from the options when no timeout is given.
+        Events that could not be delivered in that time are dropped.
+        """
         if self._closed:
             return
         self._closed = True
+        budget = self._options.close_timeout_seconds if timeout is None else timeout
+        deadline = time.monotonic() + max(budget, 0.0)
         try:
+            # Stop the refresh loop without waiting for it, then spend the
+            # budget on delivering events.
             if self._poller is not None:
-                self._poller.stop(timeout=self._options.config_timeout_seconds)
+                self._poller.stop(timeout=0.0)
+            self._pipeline.close(max(0.0, deadline - time.monotonic()))
+            join_seconds = min(POLLER_JOIN_SECONDS, max(0.0, deadline - time.monotonic()))
+            if self._poller is not None:
+                self._poller.stop(timeout=join_seconds)
             if self._oneshot_thread is not None:
-                self._oneshot_thread.join(timeout=self._options.config_timeout_seconds)
+                self._oneshot_thread.join(timeout=join_seconds)
                 self._oneshot_thread = None
             if self._owns_source and isinstance(self._source, HTTPConfigSource):
                 self._source.close()
             if self._resolve_client is not None:
                 self._resolve_client.close()
-            self._pipeline.close(timeout)
         except Exception as error:
             self._reporter.side_effect_error("close", error)
 
@@ -716,6 +870,9 @@ class TrafficalClient:
     def _ensure_alive(self) -> None:
         if self._poller is not None:
             self._poller.ensure_alive()
+
+    def _report_cache_error(self, error: Exception) -> None:
+        self._reporter.side_effect_error("config.cache", error)
 
     def _contain(self, tag: str, error: Exception) -> None:
         self._reporter.resolution_error(tag, error, expected=isinstance(error, ResolveRequestError))
@@ -748,4 +905,15 @@ class TrafficalClient:
             return
         event = build_decision_event(decision, self._options, requested_parameters, latency_ms)
         if event is not None:
-            self._pipeline.emit(event)
+            self._dispatch(event)
+
+    def _dispatch(self, event: Event) -> None:
+        """Hands a built event to ``event_logger`` and to cloud delivery."""
+        event_logger = self._options.event_logger
+        if event_logger is not None:
+            try:
+                # A scrubbed copy: safe to serialize and safe for the logger to change.
+                event_logger(json_safe(event))
+            except Exception as error:
+                self._reporter.side_effect_error("event_logger", error, "event_log")
+        self._pipeline.emit(event)
