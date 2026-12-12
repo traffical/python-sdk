@@ -14,6 +14,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
 
+from traffical.engine.limits import finite_number, to_double
 from traffical.engine.strings import js_string
 from traffical.engine.types import (
     Allocation,
@@ -45,9 +46,11 @@ def compute_allocation_score(coefficients: AllocationCoefficients, context: Cont
     score = float(coefficients.intercept)
 
     for numeric in coefficients.numeric:
-        value = context.get(numeric.key)
-        if isinstance(value, (int, float)) and not isinstance(value, bool):
-            score += numeric.coef * value
+        # A non-finite context value (NaN, +/-Infinity, an integer beyond the
+        # double range) counts as missing, so it never reaches the softmax.
+        value = finite_number(context.get(numeric.key))
+        if value is not None:
+            score += numeric.coef * to_double(value)
         else:
             score += numeric.missing
 
@@ -72,10 +75,15 @@ def softmax_probabilities(scores: Sequence[float], gamma: float) -> list[float]:
     safe_gamma = max(gamma, _MIN_GAMMA)
     scaled = [s / safe_gamma for s in scores]
     max_scaled = max(scaled)
+    if not math.isfinite(max_scaled):
+        # Scores overflowed the double range; no ordering can be trusted.
+        return [1 / len(scores)] * len(scores)
     exps = [math.exp(s - max_scaled) for s in scaled]
     sum_exp = 0.0
     for e in exps:
         sum_exp += e
+    if not sum_exp > 0:
+        return [1 / len(scores)] * len(scores)
     return [e / sum_exp for e in exps]
 
 

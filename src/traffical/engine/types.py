@@ -4,13 +4,25 @@ Frozen dataclasses mirroring sdk-spec/schemas/config-bundle.schema.json and the
 JS reference types (js-sdk/packages/core/src/types). Wire JSON is camelCase;
 each bundle-side type exposes ``from_dict`` which parses defensively: unknown
 keys are ignored, optional keys default to ``None``/empty.
+
+``ConfigBundle.from_dict`` validates the whole bundle first (see
+``validation``) and raises ``ValueError`` for one that is not safely
+resolvable. The optional ``contextualModel``, ``entityConfig`` and
+``entityState`` blocks are parsed strictly but dropped when malformed, which
+degrades the affected policy to bucket-based resolution instead of rejecting
+the bundle. Numbers read from the wire must be finite to be used (S11).
 """
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
-from typing import Any, Literal
+from typing import Any, Literal, TypeVar
+
+from traffical.engine.limits import MAX_BUCKET_COUNT, exact_int, finite_number
+from traffical.engine.validation import validate_bundle
+
+_T = TypeVar("_T")
 
 ParameterType = Literal["string", "number", "boolean", "json"]
 ParameterValue = str | int | float | bool | dict[str, Any] | list[Any] | None
@@ -19,6 +31,7 @@ Context = Mapping[str, Any]
 PolicyState = Literal["draft", "running", "paused", "completed"]
 PolicyKind = Literal["static", "adaptive"]
 ResolutionMode = Literal["bundle", "edge"]
+DecisionReason = Literal["resolved", "default", "no-bundle", "error"]
 ConditionOperator = Literal[
     "eq",
     "neq",
@@ -35,6 +48,49 @@ ConditionOperator = Literal[
     "exists",
     "notExists",
 ]
+
+
+def _finite(data: Mapping[str, Any], key: str) -> float | int:
+    value = finite_number(data.get(key))
+    if value is None:
+        raise ValueError(f"{key} is not a finite number")
+    return value
+
+
+def _string(data: Mapping[str, Any], key: str) -> str:
+    value = data.get(key)
+    if not isinstance(value, str) or not value:
+        raise ValueError(f"{key} is not a non-empty string")
+    return value
+
+
+def _optional_string(value: Any) -> str | None:
+    return value if isinstance(value, str) else None
+
+
+def _mapping(value: Any, name: str) -> Mapping[str, Any]:
+    if not isinstance(value, Mapping):
+        raise ValueError(f"{name} is not an object")
+    return value
+
+
+def _items(value: Any) -> list[Any]:
+    """A list value as-is; an absent or null one as empty."""
+    if value is None:
+        return []
+    if not isinstance(value, list):
+        raise ValueError("expected an array")
+    return value
+
+
+def _optional_block(parse: Callable[[Any], _T], raw: Any) -> _T | None:
+    """Parses an optional block, dropping it (None) when it is malformed."""
+    if raw is None:
+        return None
+    try:
+        return parse(raw)
+    except Exception:
+        return None
 
 
 @dataclass(frozen=True)
@@ -56,13 +112,13 @@ class HashingConfig:
         unit_key = data.get("unitKey")
         if not isinstance(unit_key, str) or not unit_key.strip():
             raise ValueError("hashing.unitKey must be a non-empty string")
-        bucket_count = data.get("bucketCount")
-        if isinstance(bucket_count, bool) or not isinstance(bucket_count, int) or bucket_count < 1:
-            raise ValueError(f"hashing.bucketCount must be an int >= 1, got {bucket_count!r}")
+        bucket_count = exact_int(data.get("bucketCount"))
+        if bucket_count is None or not 1 <= bucket_count <= MAX_BUCKET_COUNT:
+            raise ValueError(f"hashing.bucketCount must be an integer in [1, {MAX_BUCKET_COUNT}]")
         return cls(
             unit_key=unit_key,
             bucket_count=bucket_count,
-            algorithm=data.get("algorithm") or "sha256-v2",
+            algorithm=_optional_string(data.get("algorithm")) or "sha256-v2",
         )
 
 
@@ -80,10 +136,10 @@ class ParameterDef:
     def from_dict(cls, data: Mapping[str, Any]) -> ParameterDef:
         return cls(
             key=data["key"],
-            type=data["type"],
+            type=data.get("type") or "string",
             default=data.get("default"),
             layer_id=data["layerId"],
-            namespace=data.get("namespace") or "",
+            namespace=_optional_string(data.get("namespace")) or "",
         )
 
 
@@ -117,7 +173,9 @@ class NumericCoefficient:
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> NumericCoefficient:
-        return cls(key=data["key"], coef=data["coef"], missing=data["missing"])
+        return cls(
+            key=_string(data, "key"), coef=_finite(data, "coef"), missing=_finite(data, "missing")
+        )
 
 
 @dataclass(frozen=True)
@@ -130,11 +188,12 @@ class CategoricalCoefficient:
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> CategoricalCoefficient:
-        return cls(
-            key=data["key"],
-            values=dict(data.get("values") or {}),
-            missing=data["missing"],
-        )
+        values: dict[str, float] = {}
+        raw_values = data.get("values")
+        if raw_values is not None:
+            for name in _mapping(raw_values, "values"):
+                values[str(name)] = _finite(raw_values, name)
+        return cls(key=_string(data, "key"), values=values, missing=_finite(data, "missing"))
 
 
 @dataclass(frozen=True)
@@ -148,10 +207,14 @@ class AllocationCoefficients:
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> AllocationCoefficients:
         return cls(
-            intercept=data["intercept"],
-            numeric=tuple(NumericCoefficient.from_dict(n) for n in data.get("numeric") or []),
+            intercept=_finite(data, "intercept"),
+            numeric=tuple(
+                NumericCoefficient.from_dict(_mapping(n, "numeric"))
+                for n in _items(data.get("numeric"))
+            ),
             categorical=tuple(
-                CategoricalCoefficient.from_dict(c) for c in data.get("categorical") or []
+                CategoricalCoefficient.from_dict(_mapping(c, "categorical"))
+                for c in _items(data.get("categorical"))
             ),
         )
 
@@ -174,15 +237,21 @@ class ContextualModel:
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> ContextualModel:
+        data = _mapping(data, "contextualModel")
+        raw_coefficients = data.get("coefficients")
+        coefficients: dict[str, AllocationCoefficients] = {}
+        if raw_coefficients is not None:
+            for name, coefs in _mapping(raw_coefficients, "coefficients").items():
+                coefficients[str(name)] = AllocationCoefficients.from_dict(
+                    _mapping(coefs, "coefficients")
+                )
         return cls(
-            gamma=data["gamma"],
-            action_probability_floor=data["actionProbabilityFloor"],
-            default_allocation_score=data["defaultAllocationScore"],
-            coefficients={
-                name: AllocationCoefficients.from_dict(coefs)
-                for name, coefs in (data.get("coefficients") or {}).items()
-            },
-            model_version=data.get("generatedAt") or data.get("modelVersion"),
+            gamma=_finite(data, "gamma"),
+            action_probability_floor=_finite(data, "actionProbabilityFloor"),
+            default_allocation_score=_finite(data, "defaultAllocationScore"),
+            coefficients=coefficients,
+            model_version=_optional_string(data.get("generatedAt"))
+            or _optional_string(data.get("modelVersion")),
         )
 
 
@@ -198,13 +267,18 @@ class Allocation:
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> Allocation:
-        raw_range = data.get("bucketRange") or [0, 0]
+        raw_range = data.get("bucketRange")
+        if not isinstance(raw_range, list) or len(raw_range) != 2:
+            raise ValueError("bucketRange is not a 2-element array")
+        start, end = exact_int(raw_range[0]), exact_int(raw_range[1])
+        if start is None or end is None:
+            raise ValueError("bucketRange bounds are not integers")
         return cls(
             name=data["name"],
-            bucket_range=(raw_range[0], raw_range[1]),
+            bucket_range=(start, end),
             overrides=dict(data.get("overrides") or {}),
-            id=data.get("id"),
-            key=data.get("key"),
+            id=_optional_string(data.get("id")),
+            key=_optional_string(data.get("key")),
         )
 
 
@@ -216,7 +290,10 @@ class ContextLogging:
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> ContextLogging:
-        return cls(allowed_fields=tuple(data.get("allowedFields") or ()))
+        fields = _mapping(data, "contextLogging").get("allowedFields")
+        if not isinstance(fields, list):
+            return cls(allowed_fields=())
+        return cls(allowed_fields=tuple(field for field in fields if isinstance(field, str)))
 
 
 @dataclass(frozen=True)
@@ -227,7 +304,7 @@ class DynamicAllocations:
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> DynamicAllocations:
-        return cls(count_key=data["countKey"])
+        return cls(count_key=_string(_mapping(data, "dynamicAllocations"), "countKey"))
 
 
 @dataclass(frozen=True)
@@ -241,11 +318,18 @@ class EntityConfig:
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> EntityConfig:
+        data = _mapping(data, "entityConfig")
+        entity_keys = _items(data.get("entityKeys"))
+        if not all(isinstance(key, str) and key for key in entity_keys):
+            raise ValueError("entityKeys must be non-empty strings")
+        resolution_mode = data.get("resolutionMode")
+        if resolution_mode not in ("bundle", "edge"):
+            raise ValueError("resolutionMode must be 'bundle' or 'edge'")
         raw_dynamic = data.get("dynamicAllocations")
         return cls(
-            entity_keys=tuple(data.get("entityKeys") or ()),
-            resolution_mode=data["resolutionMode"],
-            edge_timeout_ms=data.get("edgeTimeoutMs"),
+            entity_keys=tuple(entity_keys),
+            resolution_mode=resolution_mode,
+            edge_timeout_ms=exact_int(data.get("edgeTimeoutMs")),
             dynamic_allocations=(
                 DynamicAllocations.from_dict(raw_dynamic) if raw_dynamic is not None else None
             ),
@@ -256,12 +340,15 @@ class EntityConfig:
 class EligibleBucketRange:
     """Bucket eligibility window [start, end] inclusive for non-overlapping policies."""
 
-    start: int
-    end: int
+    start: float
+    end: float
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> EligibleBucketRange:
-        return cls(start=data["start"], end=data["end"])
+        start, end = finite_number(data.get("start")), finite_number(data.get("end"))
+        if start is None or end is None:
+            raise ValueError("eligibleBucketRange bounds are not finite numbers")
+        return cls(start=start, end=end)
 
 
 @dataclass(frozen=True)
@@ -274,10 +361,17 @@ class EntityWeights:
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> EntityWeights:
+        data = _mapping(data, "entity weights")
+        weights: list[float] = []
+        for raw in _items(data.get("weights")):
+            weight = finite_number(raw)
+            if weight is None:
+                raise ValueError("weights must be finite numbers")
+            weights.append(weight)
         return cls(
-            entity_id=data["entityId"],
-            weights=tuple(data.get("weights") or ()),
-            computed_at=data.get("computedAt") or "",
+            entity_id=_optional_string(data.get("entityId")) or "",
+            weights=tuple(weights),
+            computed_at=_optional_string(data.get("computedAt")) or "",
         )
 
 
@@ -290,13 +384,17 @@ class EntityPolicyState:
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> EntityPolicyState:
-        raw_global = data.get("_global")
+        data = _mapping(data, "entityState")
+        entities: dict[str, EntityWeights] = {}
+        raw_entities = data.get("entities")
+        if isinstance(raw_entities, Mapping):
+            for entity_id, raw_weights in raw_entities.items():
+                parsed = _optional_block(EntityWeights.from_dict, raw_weights)
+                if parsed is not None:
+                    entities[str(entity_id)] = parsed
         return cls(
-            global_weights=EntityWeights.from_dict(raw_global) if raw_global is not None else None,
-            entities={
-                entity_id: EntityWeights.from_dict(weights)
-                for entity_id, weights in (data.get("entities") or {}).items()
-            },
+            global_weights=_optional_block(EntityWeights.from_dict, data.get("_global")),
+            entities=entities,
         )
 
 
@@ -318,25 +416,20 @@ class Policy:
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> Policy:
-        raw_logging = data.get("contextLogging")
-        raw_model = data.get("contextualModel")
-        raw_entity = data.get("entityConfig")
         raw_range = data.get("eligibleBucketRange")
         return cls(
             id=data["id"],
             state=data["state"],
-            kind=data["kind"],
+            kind=data.get("kind") or "static",
             allocations=tuple(Allocation.from_dict(a) for a in data.get("allocations") or []),
             conditions=tuple(Condition.from_dict(c) for c in data.get("conditions") or []),
-            key=data.get("key"),
-            state_version=data.get("stateVersion"),
-            context_logging=(
-                ContextLogging.from_dict(raw_logging) if raw_logging is not None else None
+            key=_optional_string(data.get("key")),
+            state_version=_optional_string(data.get("stateVersion")),
+            context_logging=_optional_block(ContextLogging.from_dict, data.get("contextLogging")),
+            contextual_model=_optional_block(
+                ContextualModel.from_dict, data.get("contextualModel")
             ),
-            contextual_model=(
-                ContextualModel.from_dict(raw_model) if raw_model is not None else None
-            ),
-            entity_config=EntityConfig.from_dict(raw_entity) if raw_entity is not None else None,
+            entity_config=_optional_block(EntityConfig.from_dict, data.get("entityConfig")),
             eligible_bucket_range=(
                 EligibleBucketRange.from_dict(raw_range) if raw_range is not None else None
             ),
@@ -391,11 +484,12 @@ class DomBinding:
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> DomBinding:
+        data = _mapping(data, "domBinding")
         return cls(
-            parameter_key=data["parameterKey"],
-            selector=data["selector"],
-            property=data["property"],
-            url_pattern=data.get("urlPattern") or "",
+            parameter_key=_string(data, "parameterKey"),
+            selector=_string(data, "selector"),
+            property=_string(data, "property"),
+            url_pattern=_optional_string(data.get("urlPattern")) or "",
         )
 
 
@@ -415,19 +509,29 @@ class ConfigBundle:
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> ConfigBundle:
+        validate_bundle(data)
+        raw_bindings = data.get("domBindings")
+        bindings = [
+            _optional_block(DomBinding.from_dict, raw)
+            for raw in (raw_bindings if isinstance(raw_bindings, list) else [])
+        ]
+        entity_state: dict[str, EntityPolicyState] = {}
+        raw_entity_state = data.get("entityState")
+        if isinstance(raw_entity_state, Mapping):
+            for policy_id, raw_state in raw_entity_state.items():
+                parsed = _optional_block(EntityPolicyState.from_dict, raw_state)
+                if parsed is not None:
+                    entity_state[str(policy_id)] = parsed
         return cls(
             version=data["version"],
-            org_id=data["orgId"],
-            project_id=data["projectId"],
-            env=data["env"],
+            org_id=_optional_string(data.get("orgId")) or "",
+            project_id=_optional_string(data.get("projectId")) or "",
+            env=_optional_string(data.get("env")) or "",
             hashing=HashingConfig.from_dict(data["hashing"]),
             parameters=tuple(ParameterDef.from_dict(p) for p in data.get("parameters") or []),
             layers=tuple(Layer.from_dict(layer) for layer in data.get("layers") or []),
-            dom_bindings=tuple(DomBinding.from_dict(b) for b in data.get("domBindings") or []),
-            entity_state={
-                policy_id: EntityPolicyState.from_dict(state)
-                for policy_id, state in (data.get("entityState") or {}).items()
-            },
+            dom_bindings=tuple(binding for binding in bindings if binding is not None),
+            entity_state=entity_state,
         )
 
 
@@ -470,7 +574,11 @@ class DecisionMetadata:
     """Metadata about a decision: timestamp, unit key, per-layer resolution, filtered context.
 
     ``config_version`` is the ``version`` of the config bundle the decision
-    was evaluated against (None when no bundle was available).
+    was evaluated against (None when no bundle was available). ``reason`` says
+    why the decision carries the values it does: ``"resolved"`` (a policy
+    matched), ``"default"`` (resolution succeeded, no policy matched),
+    ``"no-bundle"`` (no usable bundle) or ``"error"`` (resolution failed and
+    was contained; the values are the caller's defaults).
     """
 
     timestamp: str
@@ -478,6 +586,7 @@ class DecisionMetadata:
     layers: tuple[LayerMetadata, ...]
     filtered_context: dict[str, Any] | None = None
     config_version: str | None = None
+    reason: DecisionReason | None = None
 
 
 @dataclass(frozen=True)
