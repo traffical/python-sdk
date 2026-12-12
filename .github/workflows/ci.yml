@@ -48,7 +48,7 @@ jobs:
         # must fail the run instead.
         env:
           TRAFFICAL_REQUIRE_SPEC_FIXTURES: "1"
-        run: uv run pytest
+        run: uv run --with pytest-cov pytest --cov=traffical --cov-branch --cov-fail-under=90
 
       - name: Type check (mypy --strict)
         run: uv run mypy src/ tests/
