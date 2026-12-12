@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import math
+import re
 import threading
 import time
 from collections.abc import Callable
@@ -27,8 +28,8 @@ from traffical import (
     TrafficalClientOptions,
 )
 from traffical.client import plain_context
-from traffical.config import BundleFileCache, ConfigSourceError
-from traffical.engine.ids import new_ulid
+from traffical.config import BundleFileCache, ConfigSourceError, InlineConfigSource
+from traffical.engine.ids import new_ulid, stable_assignment_id
 from traffical.events import EventPipeline
 from traffical.events.flusher import MAX_BATCH_SIZE, MIN_ATTEMPT_TIMEOUT, encode_batch
 
@@ -153,11 +154,42 @@ class TestAssignmentEntries:
             assert entry.decision_id == decision.decision_id
             assert entry.policy_id == layer.policy_id
             assert entry.allocation_name == layer.allocation_name
-            row, logged_row = entry.to_row(), logged_entry.to_row()
-            row.pop("assignment_id")
-            logged_row.pop("assignment_id")
-            assert row == logged_row
+            assert entry.to_row() == logged_entry.to_row()
             json.dumps(entry.to_row(), allow_nan=False)
+
+    def test_ids_are_stable_per_row(self, basic_bundle: dict[str, Any]) -> None:
+        with TrafficalClient(make_options(EdgeRecorder(basic_bundle))) as client:
+            assert client.wait_for_ready(timeout=5.0)
+            decision = client.decide(CONTEXT, DEFAULTS)
+            other = client.decide(CONTEXT, DEFAULTS)
+            decisions = client.assignment_entries(decision)
+            again = client.assignment_entries(decision)
+            exposures = client.assignment_entries(decision, "exposure")
+            others = client.assignment_entries(other)
+        assert decisions
+        assert [entry.id for entry in decisions] == [entry.id for entry in again]
+        ids = [entry.id for entry in (*decisions, *exposures, *others)]
+        assert len(set(ids)) == len(ids)
+        for entry in decisions:
+            assert entry.id is not None
+            assert re.fullmatch(r"asn_[0-7][0-9A-HJKMNP-TV-Z]{25}", entry.id)
+            assert entry.id[4:14] == decision.decision_id[4:14]
+
+    def test_id_for_a_decision_id_of_another_shape(self) -> None:
+        first = stable_assignment_id("server-made-id", "layer", "policy", "decision")
+        assert first == stable_assignment_id("server-made-id", "layer", "policy", "decision")
+        assert first != stable_assignment_id("server-made-id", "layer", "policy", "exposure")
+        assert first != stable_assignment_id("server-made-id", "layer2", "policy", "decision")
+        assert re.fullmatch(r"asn_[0-7][0-9A-HJKMNP-TV-Z]{25}", first)
+
+    def test_entry_names_the_unit_key_field(self, basic_bundle: dict[str, Any]) -> None:
+        with TrafficalClient(make_options(EdgeRecorder(basic_bundle))) as client:
+            assert client.wait_for_ready(timeout=5.0)
+            decision = client.decide(CONTEXT, DEFAULTS)
+            entries = client.assignment_entries(decision)
+        assert decision.metadata.unit_key_field == "userId"
+        assert {entry.unit_key_field for entry in entries} == {"userId"}
+        assert "unit_key_field" not in entries[0].to_row()
 
     def test_fallback_decision_has_no_rows(self) -> None:
         recorder = EdgeRecorder(config_status=500)
@@ -279,6 +311,21 @@ class TestBundleCache:
         assert diagnostics.side_effect_errors == 2
         assert diagnostics.last_error is not None
         assert diagnostics.last_error.tag == "config.cache"
+
+    def test_custom_source_neither_reads_nor_writes_the_cache(
+        self, basic_bundle: dict[str, Any], tmp_path: Path
+    ) -> None:
+        path = tmp_path / "bundle.json"
+        path.write_text(json.dumps({**basic_bundle, "version": "cached"}))
+        options = make_options(
+            EdgeRecorder(),
+            config_source=InlineConfigSource(basic_bundle),
+            config_cache_path=path,
+        )
+        with TrafficalClient(options) as client:
+            assert client.wait_for_ready(timeout=5.0)
+            assert client.get_diagnostics().config_version == basic_bundle["version"]
+        assert json.loads(path.read_text())["version"] == "cached"
 
     def test_unreadable_cache_raises_a_source_error(self, tmp_path: Path) -> None:
         assert BundleFileCache(tmp_path / "missing.json").load() is None
@@ -592,6 +639,75 @@ class TestBatchingSink:
             sink.put(2)
             assert delivered.wait(5.0)
             assert batches == [[1, 2]]
+        finally:
+            sink.close()
+
+    def test_steady_load_goes_out_in_full_batches(self) -> None:
+        sizes: list[int] = []
+
+        def handler(batch: list[int]) -> None:
+            sizes.append(len(batch))
+            time.sleep(0.002)
+
+        sink: BatchingSink[int] = BatchingSink(
+            handler, batch_size=100, flush_interval_seconds=60.0, register_atexit=False
+        )
+        try:
+            for index in range(1050):
+                sink.put(index)
+                if index % 10 == 0:
+                    time.sleep(0.0005)
+            for _ in range(500):
+                if sink.delivered_count == 1000:
+                    break
+                time.sleep(0.01)
+            assert sizes == [100] * 10
+            assert sink.queue_size == 50
+        finally:
+            sink.close()
+        assert sizes == [100] * 10 + [50]
+
+    def test_interval_flush_under_load_sends_one_partial_batch(self) -> None:
+        sizes: list[int] = []
+
+        def handler(batch: list[int]) -> None:
+            sizes.append(len(batch))
+            time.sleep(0.003)
+
+        sink: BatchingSink[int] = BatchingSink(
+            handler, batch_size=100, flush_interval_seconds=0.1, register_atexit=False
+        )
+        started = time.monotonic()
+        count = 0
+        while time.monotonic() - started < 0.6:
+            sink.put(count)
+            count += 1
+            time.sleep(0.0003)
+        sink.close()
+        assert sum(sizes) == count
+        partial = [size for size in sizes if size < 100]
+        # One partial batch per elapsed interval, plus the one close() sends.
+        assert len(partial) <= 8
+        assert len(sizes) <= count // 100 + 8
+
+    def test_partial_batch_waits_for_the_interval(self) -> None:
+        delivered: list[float] = []
+        sink: BatchingSink[int] = BatchingSink(
+            lambda batch: delivered.append(time.monotonic()),
+            batch_size=100,
+            flush_interval_seconds=0.3,
+            register_atexit=False,
+        )
+        try:
+            started = time.monotonic()
+            sink.put(1)
+            time.sleep(0.1)
+            assert delivered == []
+            for _ in range(500):
+                if delivered:
+                    break
+                time.sleep(0.01)
+            assert delivered and delivered[0] - started >= 0.25
         finally:
             sink.close()
 
