@@ -578,7 +578,9 @@ class DecisionMetadata:
     why the decision carries the values it does: ``"resolved"`` (a policy
     matched), ``"default"`` (resolution succeeded, no policy matched),
     ``"no-bundle"`` (no usable bundle) or ``"error"`` (resolution failed and
-    was contained; the values are the caller's defaults).
+    was contained; the values are the caller's defaults). ``unit_key_field``
+    is the name of the context field ``unit_key_value`` was read from (the
+    bundle's ``hashing.unitKey``), or None when it is not known.
     """
 
     timestamp: str
@@ -587,6 +589,7 @@ class DecisionMetadata:
     filtered_context: dict[str, Any] | None = None
     config_version: str | None = None
     reason: DecisionReason | None = None
+    unit_key_field: str | None = None
 
 
 @dataclass(frozen=True)

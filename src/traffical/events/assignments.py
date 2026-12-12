@@ -16,7 +16,7 @@ from dataclasses import dataclass
 from typing import Any, Literal
 
 from traffical.diagnostics import ErrorReporter
-from traffical.engine.ids import new_assignment_id
+from traffical.engine.ids import stable_assignment_id
 from traffical.engine.types import Decision, LayerMetadata
 from traffical.events.dedup import DecisionDeduplicator
 from traffical.events.jsonsafe import json_safe
@@ -35,6 +35,11 @@ class AssignmentLogEntry:
     propensity-logging fields of the layer resolution for off-policy training
     (all None when not applicable). ``to_row()`` maps the entry onto the
     warehouse-friendly snake_case row shape.
+
+    ``id`` is derived from the decision, layer, policy and type, so the same
+    row always carries the same id. ``unit_key_field`` names the context field
+    ``unit_key`` was read from (for example ``"userId"``); it is not part of
+    ``to_row()``.
     """
 
     unit_key: str
@@ -59,6 +64,7 @@ class AssignmentLogEntry:
     probability: float | None = None
     model_version: str | None = None
     config_version: str | None = None
+    unit_key_field: str | None = None
 
     def to_row(self) -> dict[str, Any]:
         """Warehouse-friendly snake_case row (mirrors the PHP WarehouseNativeLogger).
@@ -186,11 +192,14 @@ class AssignmentLogEmitter:
             properties=decision.metadata.filtered_context,
             decision_id=decision.decision_id,
             anonymous_id=None,
-            id=new_assignment_id(),
+            id=stable_assignment_id(
+                decision.decision_id, layer.layer_id, layer.policy_id or "", entry_type
+            ),
             bucket=layer.bucket if layer.bucket >= 0 else None,
             probability=layer.probability,
             model_version=layer.model_version,
             config_version=decision.metadata.config_version,
+            unit_key_field=decision.metadata.unit_key_field,
         )
 
     def handle_fork(self) -> None:

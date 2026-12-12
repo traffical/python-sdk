@@ -415,6 +415,7 @@ def decide(
             filtered_context=_filter_context(context, result.matched_policies),
             config_version=bundle.version if bundle is not None else None,
             reason=decision_reason(bundle is not None, result.layers),
+            unit_key_field=bundle.hashing.unit_key if bundle is not None else None,
         ),
     )
 
