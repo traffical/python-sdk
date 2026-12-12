@@ -20,7 +20,7 @@ from typing import Literal
 logger = logging.getLogger("traffical")
 
 ErrorCallback = Callable[[str, Exception], None]
-SideEffectKind = Literal["assignment_log", "other"]
+SideEffectKind = Literal["assignment_log", "event_log", "other"]
 
 DEFAULT_REPEAT_INTERVAL_SECONDS = 300.0
 MAX_TRACKED_ERROR_KEYS = 256
@@ -49,6 +49,7 @@ class Diagnostics:
 
     resolution_errors: int = 0
     dropped_assignment_logs: int = 0
+    dropped_event_logs: int = 0
     rejected_bundles: int = 0
     side_effect_errors: int = 0
     config_fetch_failures: int = 0
@@ -66,6 +67,7 @@ class Diagnostics:
 class _Counters:
     resolution_errors: int = 0
     dropped_assignment_logs: int = 0
+    dropped_event_logs: int = 0
     rejected_bundles: int = 0
     side_effect_errors: int = 0
     config_fetch_failures: int = 0
@@ -107,6 +109,8 @@ class ErrorReporter:
         with self._lock:
             if kind == "assignment_log":
                 self._counters.dropped_assignment_logs += 1
+            elif kind == "event_log":
+                self._counters.dropped_event_logs += 1
             else:
                 self._counters.side_effect_errors += 1
         self._report(tag, error, with_traceback=True)
@@ -153,6 +157,7 @@ class ErrorReporter:
             return Diagnostics(
                 resolution_errors=c.resolution_errors,
                 dropped_assignment_logs=c.dropped_assignment_logs,
+                dropped_event_logs=c.dropped_event_logs,
                 rejected_bundles=c.rejected_bundles,
                 side_effect_errors=c.side_effect_errors,
                 config_fetch_failures=c.config_fetch_failures,

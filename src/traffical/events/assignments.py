@@ -17,7 +17,7 @@ from typing import Any, Literal
 
 from traffical.diagnostics import ErrorReporter
 from traffical.engine.ids import new_assignment_id
-from traffical.engine.types import Decision
+from traffical.engine.types import Decision, LayerMetadata
 from traffical.events.dedup import DecisionDeduplicator
 from traffical.events.jsonsafe import json_safe
 
@@ -114,6 +114,7 @@ class AssignmentLogEmitter:
         sdk_name: str,
         sdk_version: str,
         reporter: ErrorReporter | None = None,
+        dedup_max_entries: int = ASSIGNMENT_LOGGER_DEDUP_MAX_ENTRIES,
     ) -> None:
         self._callback = callback
         self._reporter = reporter if reporter is not None else ErrorReporter()
@@ -126,7 +127,7 @@ class AssignmentLogEmitter:
         if callback is not None and deduplicate:
             self._dedup = DecisionDeduplicator(
                 ttl_seconds=ASSIGNMENT_LOGGER_DEDUP_TTL_SECONDS,
-                max_entries=ASSIGNMENT_LOGGER_DEDUP_MAX_ENTRIES,
+                max_entries=dedup_max_entries,
             )
 
     @property
@@ -148,34 +149,49 @@ class AssignmentLogEmitter:
                 key = f"{unit_key}:{layer.policy_id}:{layer.allocation_name}:{entry_type}"
                 if not self._dedup.check_and_mark(key):
                     continue
-            entry = AssignmentLogEntry(
-                unit_key=unit_key,
-                policy_id=layer.policy_id,
-                allocation_name=layer.allocation_name,
-                timestamp=decision.metadata.timestamp,
-                layer_id=layer.layer_id,
-                org_id=self._org_id,
-                project_id=self._project_id,
-                env=self._env,
-                type=entry_type,
-                policy_key=layer.policy_key,
-                allocation_key=layer.allocation_key,
-                allocation_id=layer.allocation_id,
-                sdk_name=self._sdk_name,
-                sdk_version=self._sdk_version,
-                properties=decision.metadata.filtered_context,
-                decision_id=decision.decision_id,
-                anonymous_id=None,
-                id=new_assignment_id(),
-                bucket=layer.bucket if layer.bucket >= 0 else None,
-                probability=layer.probability,
-                model_version=layer.model_version,
-                config_version=decision.metadata.config_version,
-            )
+            entry = self._entry(decision, layer, entry_type)
             try:
                 callback(entry)
             except Exception as error:
                 self._reporter.side_effect_error("assignment_logger", error, "assignment_log")
+
+    def entries(self, decision: Decision, entry_type: AssignmentType) -> list[AssignmentLogEntry]:
+        """The entries ``emit`` would produce, without deduplication or the callback."""
+        if not decision.metadata.unit_key_value:
+            return []
+        return [
+            self._entry(decision, layer, entry_type)
+            for layer in decision.metadata.layers
+            if layer.policy_id and layer.allocation_name
+        ]
+
+    def _entry(
+        self, decision: Decision, layer: LayerMetadata, entry_type: AssignmentType
+    ) -> AssignmentLogEntry:
+        return AssignmentLogEntry(
+            unit_key=decision.metadata.unit_key_value,
+            policy_id=layer.policy_id or "",
+            allocation_name=layer.allocation_name or "",
+            timestamp=decision.metadata.timestamp,
+            layer_id=layer.layer_id,
+            org_id=self._org_id,
+            project_id=self._project_id,
+            env=self._env,
+            type=entry_type,
+            policy_key=layer.policy_key,
+            allocation_key=layer.allocation_key,
+            allocation_id=layer.allocation_id,
+            sdk_name=self._sdk_name,
+            sdk_version=self._sdk_version,
+            properties=decision.metadata.filtered_context,
+            decision_id=decision.decision_id,
+            anonymous_id=None,
+            id=new_assignment_id(),
+            bucket=layer.bucket if layer.bucket >= 0 else None,
+            probability=layer.probability,
+            model_version=layer.model_version,
+            config_version=decision.metadata.config_version,
+        )
 
     def handle_fork(self) -> None:
         if self._dedup is not None:

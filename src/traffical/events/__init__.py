@@ -21,7 +21,7 @@ from traffical.events.flusher import (
     events_batch_url,
 )
 from traffical.events.logger import AsyncEventPipeline, EventPipeline
-from traffical.events.queue import Event, EventQueue
+from traffical.events.queue import Event, EventLogger, EventQueue
 
 __all__ = [
     "EVENTS_BATCH_PATH",
@@ -34,6 +34,7 @@ __all__ = [
     "DecisionDeduplicator",
     "Event",
     "EventFlusher",
+    "EventLogger",
     "EventPipeline",
     "EventQueue",
     "batch_headers",

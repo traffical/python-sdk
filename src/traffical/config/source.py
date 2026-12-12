@@ -7,7 +7,10 @@ stays agnostic to the delivery mechanism.
 
 from __future__ import annotations
 
+import contextlib
 import json
+import os
+import threading
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -78,6 +81,58 @@ def _suggested_refresh_ms(response: httpx.Response, data: Any = None) -> int | N
     return _parse_suggested_refresh_ms(data)
 
 
+class BundleFileCache:
+    """The last bundle that was fetched and validated, kept in a file.
+
+    A process that starts while the config endpoint is unreachable resolves
+    against this bundle instead of the caller's defaults. Writes go to a
+    temporary file that is then renamed over the target, so a reader never
+    sees a partial file and several processes can share one path.
+    """
+
+    def __init__(self, path: str | os.PathLike[str]) -> None:
+        self._path = Path(path)
+
+    @property
+    def path(self) -> Path:
+        return self._path
+
+    def load(self) -> ConfigBundle | None:
+        """The cached bundle, or None when there is no file. Raises when it is unusable.
+
+        An unusable file is removed, so the same failure is not reported on
+        every start.
+        """
+        try:
+            raw = self._path.read_bytes()
+        except FileNotFoundError:
+            return None
+        except OSError as exc:
+            raise ConfigSourceError(f"could not read config cache {self._path}: {exc}") from exc
+        try:
+            return coerce_bundle(parse_json_strict(raw))
+        except Exception as exc:
+            with contextlib.suppress(OSError):
+                self._path.unlink()
+            raise InvalidBundleError(f"discarded config cache {self._path}: {exc}") from exc
+
+    def store(self, content: bytes) -> None:
+        """Replaces the cache with ``content`` (the body of a validated response)."""
+        self._path.parent.mkdir(parents=True, exist_ok=True)
+        temporary = self._path.with_name(
+            f".{self._path.name}.{os.getpid()}.{threading.get_ident()}.tmp"
+        )
+        try:
+            fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(content)
+            os.replace(temporary, self._path)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                temporary.unlink()
+            raise
+
+
 @runtime_checkable
 class ConfigSource(Protocol):
     """A source of config bundles; ``fetch`` raises ConfigSourceError on failure."""
@@ -115,11 +170,15 @@ class HTTPConfigSource:
         timeout: float = DEFAULT_TIMEOUT_SECONDS,
         client: httpx.Client | None = None,
         transport: httpx.BaseTransport | None = None,
+        cache: BundleFileCache | None = None,
+        on_cache_error: Callable[[Exception], None] | None = None,
     ) -> None:
         self._url = f"{base_url.rstrip('/')}/v1/config/{project_id}"
         self._env = env
         self._api_key = api_key
         self._etag: str | None = None
+        self._cache = cache
+        self._on_cache_error = on_cache_error
         self._owns_client = client is None
         self._timeout = timeout
         self._transport = transport
@@ -173,6 +232,7 @@ class HTTPConfigSource:
         bundle = coerce_bundle(data)
 
         self._etag = response.headers.get("ETag")
+        self._store_in_cache(response.content)
         return FetchResult(
             bundle=bundle,
             version=self._etag,
@@ -188,6 +248,16 @@ class HTTPConfigSource:
 
     def __exit__(self, *exc_info: object) -> None:
         self.close()
+
+    def _store_in_cache(self, content: bytes) -> None:
+        if self._cache is None:
+            return
+        try:
+            self._cache.store(content)
+        except Exception as error:
+            # The fetched bundle is still used; only the copy on disk is missing.
+            if self._on_cache_error is not None:
+                self._on_cache_error(error)
 
 
 def _status_message(status: int) -> str:
