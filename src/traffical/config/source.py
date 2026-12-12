@@ -10,7 +10,6 @@ from __future__ import annotations
 import contextlib
 import json
 import os
-import threading
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -120,7 +119,7 @@ class BundleFileCache:
         """Replaces the cache with ``content`` (the body of a validated response)."""
         self._path.parent.mkdir(parents=True, exist_ok=True)
         temporary = self._path.with_name(
-            f".{self._path.name}.{os.getpid()}.{threading.get_ident()}.tmp"
+            f".{self._path.name}.{os.getpid()}.{os.urandom(6).hex()}.tmp"
         )
         try:
             fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
