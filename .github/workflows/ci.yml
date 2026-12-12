@@ -8,9 +8,9 @@ on:
 env:
   # The published npm pin the SDK conforms to. The stale-pin gate below fails
   # CI when a newer sdk-spec tag exists, so this must be bumped in lockstep.
-  SDK_SPEC_VERSION: "0.9.0"
+  SDK_SPEC_VERSION: "0.10.0"
   # CI checks out this published sdk-spec tag for the fixtures + schemas.
-  SDK_SPEC_REF: "v0.9.0"
+  SDK_SPEC_REF: "v0.10.0"
 
 jobs:
   test:
@@ -44,6 +44,10 @@ jobs:
         run: uv sync --frozen
 
       - name: Tests (unit + sdk-spec conformance)
+        # Conformance tests skip without the fixtures; here a missing checkout
+        # must fail the run instead.
+        env:
+          TRAFFICAL_REQUIRE_SPEC_FIXTURES: "1"
         run: uv run pytest
 
       - name: Type check (mypy --strict)
