@@ -30,6 +30,7 @@ import re
 from collections.abc import Mapping, Sequence
 from typing import Any, Final
 
+from traffical.engine.limits import to_double
 from traffical.engine.types import Condition, Context
 
 
@@ -86,8 +87,8 @@ def evaluate_condition(condition: Condition, context: Context) -> bool:
         # missing threshold MUST NOT be coerced to 0.
         if not _is_number(context_value) or not _is_number(value):
             return False
-        bound = float(value)
-        left = float(context_value)
+        bound = to_double(value)
+        left = to_double(context_value)
         if op == "gt":
             return left > bound
         if op == "gte":
@@ -114,7 +115,8 @@ def evaluate_condition(condition: Condition, context: Context) -> bool:
             return False
         try:
             return re.search(value, context_value) is not None
-        except re.error:
+        except (re.error, RecursionError, OverflowError, MemoryError):
+            # An invalid or pathological pattern never matches and never raises.
             return False
     if op == "exists":
         return context_value is not _UNDEFINED and context_value is not None
@@ -169,7 +171,7 @@ def _strict_equals(a: Any, b: Any) -> bool:
     if isinstance(a, bool) or isinstance(b, bool):
         return isinstance(a, bool) and isinstance(b, bool) and a == b
     if _is_number(a) and _is_number(b):
-        return float(a) == float(b)
+        return to_double(a) == to_double(b)
     if isinstance(a, str) and isinstance(b, str):
         return a == b
     if a is None or b is None:

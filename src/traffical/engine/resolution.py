@@ -16,7 +16,6 @@ and their own clock; the JS reference generates both internally).
 
 from __future__ import annotations
 
-import math
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
@@ -24,6 +23,7 @@ from typing import Any
 from traffical.engine.conditions import UNDEFINED, evaluate_conditions, lookup_field
 from traffical.engine.contextual import resolve_contextual_policy
 from traffical.engine.hashing import compute_bucket, is_in_bucket_range
+from traffical.engine.limits import dynamic_allocation_count
 from traffical.engine.strings import js_string
 from traffical.engine.types import (
     Allocation,
@@ -31,6 +31,7 @@ from traffical.engine.types import (
     Context,
     Decision,
     DecisionMetadata,
+    DecisionReason,
     LayerMetadata,
     ParameterDef,
     ParameterValue,
@@ -115,23 +116,29 @@ def _resolve_per_entity_policy(
     if not entity_id:
         return None
 
-    if entity_config.dynamic_allocations is not None:
-        count = context.get(entity_config.dynamic_allocations.count_key)
-        if isinstance(count, bool) or not isinstance(count, int | float) or count <= 0:
+    dynamic = entity_config.dynamic_allocations
+    if dynamic is not None:
+        # S11: the count must be number-typed, finite and, floored, within
+        # [1, 10 000]; otherwise the policy is skipped.
+        count = dynamic_allocation_count(context.get(dynamic.count_key))
+        if count is None:
             return None
-        allocation_count = math.floor(count)
-        allocations = [_dynamic_allocation(policy.id, i) for i in range(allocation_count)]
+        allocation_count = count
     else:
-        allocations = list(policy.allocations)
-        allocation_count = len(allocations)
-
+        allocation_count = len(policy.allocations)
     if allocation_count == 0:
         return None
 
     weights = _get_entity_weights(bundle, policy.id, entity_id, allocation_count)
     seed = f"{entity_id}:{unit_key_value}:{policy.id}"
     selected_index = weighted_selection(weights, seed)
-    return allocations[selected_index], entity_id, weights[selected_index]
+    # A dynamic allocation exists only as its index, so just the selected one is built.
+    allocation = (
+        _dynamic_allocation(policy.id, selected_index)
+        if dynamic is not None
+        else policy.allocations[selected_index]
+    )
+    return allocation, entity_id, weights[selected_index]
 
 
 def _find_matching_allocation(
@@ -407,5 +414,16 @@ def decide(
             layers=result.layers,
             filtered_context=_filter_context(context, result.matched_policies),
             config_version=bundle.version if bundle is not None else None,
+            reason=decision_reason(bundle is not None, result.layers),
         ),
     )
+
+
+def decision_reason(has_bundle: bool, layers: tuple[LayerMetadata, ...]) -> DecisionReason:
+    """``no-bundle`` without a bundle, ``resolved`` when any layer matched a policy,
+    otherwise ``default``."""
+    if not has_bundle:
+        return "no-bundle"
+    if any(layer.policy_id for layer in layers):
+        return "resolved"
+    return "default"
