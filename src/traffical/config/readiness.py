@@ -30,9 +30,17 @@ class BundleSink(Protocol):
 
     def mark_refreshed(self) -> None: ...
 
+    def mark_attempted(self) -> None: ...
+
 
 class BundleStore:
-    """Thread-safe holder for the current bundle and its availability."""
+    """Thread-safe holder for the current bundle and its availability.
+
+    ``wait_for_ready()`` without a timeout returns as soon as the outcome of
+    the first fetch attempt is known (see ``mark_attempted``), so it cannot
+    hang while the SDK is failing open. With a timeout it keeps waiting for a
+    bundle through retries until the timeout elapses.
+    """
 
     def __init__(
         self,
@@ -41,6 +49,7 @@ class BundleStore:
     ) -> None:
         self._lock = threading.Lock()
         self._ready = threading.Event()
+        self._settled = threading.Event()
         self._bundle: ConfigBundle | None = None
         self._availability = DataAvailability.DEFAULTS
         if initial is not None:
@@ -66,6 +75,7 @@ class BundleStore:
             if availability > self._availability:
                 self._availability = availability
         self._ready.set()
+        self._settled.set()
 
     def mark_refreshed(self) -> None:
         """Upgrades availability after a 304 confirms the held bundle is fresh."""
@@ -73,7 +83,25 @@ class BundleStore:
             if self._bundle is not None and self._availability < DataAvailability.REFRESHED:
                 self._availability = DataAvailability.REFRESHED
 
+    def mark_attempted(self) -> None:
+        """Records that a fetch attempt finished, whether or not it produced a bundle."""
+        self._settled.set()
+
+    def handle_fork(self) -> None:
+        """Re-arms the lock and events in a forked child (inherited ones may be held)."""
+        ready, settled = self._ready.is_set(), self._settled.is_set()
+        self._lock = threading.Lock()
+        self._ready = threading.Event()
+        self._settled = threading.Event()
+        if ready:
+            self._ready.set()
+        if settled:
+            self._settled.set()
+
     def wait_for_ready(self, timeout: float | None = None) -> bool:
+        if timeout is None:
+            self._settled.wait()
+            return self._ready.is_set()
         return self._ready.wait(timeout)
 
 
@@ -90,6 +118,7 @@ class AsyncBundleStore:
         initial_availability: DataAvailability = DataAvailability.CACHED,
     ) -> None:
         self._ready = asyncio.Event()
+        self._settled = asyncio.Event()
         self._bundle: ConfigBundle | None = None
         self._availability = DataAvailability.DEFAULTS
         if initial is not None:
@@ -112,15 +141,20 @@ class AsyncBundleStore:
         if availability > self._availability:
             self._availability = availability
         self._ready.set()
+        self._settled.set()
 
     def mark_refreshed(self) -> None:
         if self._bundle is not None and self._availability < DataAvailability.REFRESHED:
             self._availability = DataAvailability.REFRESHED
 
+    def mark_attempted(self) -> None:
+        """Records that a fetch attempt finished, whether or not it produced a bundle."""
+        self._settled.set()
+
     async def wait_for_ready(self, timeout: float | None = None) -> bool:
         if timeout is None:
-            await self._ready.wait()
-            return True
+            await self._settled.wait()
+            return self._ready.is_set()
         try:
             await asyncio.wait_for(self._ready.wait(), timeout)
         except asyncio.TimeoutError:

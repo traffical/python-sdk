@@ -3,12 +3,14 @@
 Both variants drain the shared :class:`EventQueue` in batches, triggered by
 batch size or interval. Batches are plain JSON ``{"events": [...]}`` with
 ``Content-Type``/``Authorization`` headers, matching the JS and PHP reference
-SDKs. Retryable failures (network, 429, 5xx) are retried with exponential
-backoff, then re-queued; a 401 disables delivery for the lifetime of the
-flusher with a single loud log. Background workers never die: flush errors are
-logged, unserializable properties are coerced via ``str()``, and the thread
-flusher is fork-aware (an ``os.register_at_fork`` hook re-arms locks in the
-child so the thread is restarted lazily on the next emit).
+SDKs. Retryable failures (network, 408, 429, 5xx) are retried with exponential
+backoff, then re-queued; any other 4xx drops the batch, and a 401 disables
+delivery for the lifetime of the flusher with a single loud log. Background
+workers never die: flush errors are logged, non-finite numbers are written as
+``null``, unserializable properties are coerced via ``str()``, and the thread
+flusher is fork-aware (an ``os.register_at_fork`` hook gives the child its own
+locks, HTTP client and an empty queue; the thread restarts lazily on the next
+emit).
 """
 
 from __future__ import annotations
@@ -24,6 +26,8 @@ from collections.abc import Sequence
 import httpx
 
 from traffical._fork import register_fork_aware
+from traffical.diagnostics import ErrorReporter
+from traffical.events.jsonsafe import json_safe
 from traffical.events.queue import Event, EventQueue
 
 DEFAULT_BATCH_SIZE = 10
@@ -37,10 +41,41 @@ EVENTS_BATCH_PATH = "/v1/events/batch"
 logger = logging.getLogger("traffical.events")
 
 
+def _dumps(payload: object) -> str:
+    return json.dumps(payload, separators=(",", ":"), default=str, allow_nan=False)
+
+
 def encode_batch(events: Sequence[Event]) -> bytes:
-    """Plain-JSON batch body; non-JSON property values are coerced via str()."""
-    body = json.dumps({"events": list(events)}, separators=(",", ":"), default=str)
+    """Plain-JSON batch body.
+
+    Non-finite numbers are written as ``null`` and non-JSON property values
+    are coerced via str(), so the body is valid for a strict JSON parser.
+    """
+    payload = {"events": list(events)}
+    try:
+        body = _dumps(payload)
+    except ValueError:
+        # A non-finite float or a circular reference; rewrite, then encode.
+        body = _dumps(json_safe(payload))
     return body.encode("utf-8")
+
+
+def encode_batch_tolerant(events: Sequence[Event]) -> tuple[bytes | None, int]:
+    """(body, dropped): encodes the batch, leaving out events that cannot be encoded."""
+    try:
+        return encode_batch(events), 0
+    except Exception:
+        kept: list[Event] = []
+        for event in events:
+            try:
+                encode_batch([event])
+            except Exception:
+                continue
+            kept.append(event)
+        dropped = len(events) - len(kept)
+        if not kept:
+            return None, dropped
+        return encode_batch(kept), dropped
 
 
 def batch_headers(api_key: str) -> dict[str, str]:
@@ -60,7 +95,40 @@ def backoff_delay(attempt: int, base: float) -> float:
 
 
 def _is_retryable(status: int) -> bool:
-    return status == 429 or status >= 500
+    return status in (408, 429) or status >= 500
+
+
+class _DeliveryLog:
+    """Counts undeliverable events and rate limits the warnings about them."""
+
+    def __init__(self, reporter: ErrorReporter | None) -> None:
+        self._reporter = reporter
+        self.rejected_count = 0
+
+    def warn(self, tag: str, message: str) -> None:
+        if self._reporter is not None:
+            self._reporter.warn(tag, message)
+        else:
+            logger.warning("Traffical %s: %s", tag, message)
+
+    def unserializable(self, count: int) -> None:
+        self.rejected_count += count
+        self.warn("events.encode", f"dropped {count} events that could not be serialized")
+
+    def rejected(self, status: int, count: int) -> None:
+        self.rejected_count += count
+        self.warn("events.delivery", f"batch rejected with HTTP {status}; dropped {count} events")
+
+    def requeued(self, attempts: int, count: int) -> None:
+        self.warn(
+            "events.delivery", f"batch failed after {attempts} attempts; {count} events re-queued"
+        )
+
+    def flush_failed(self, error: Exception) -> None:
+        if self._reporter is not None:
+            self._reporter.side_effect_error("events.flush", error)
+        else:
+            logger.warning("Traffical event flush failed; flusher keeps running", exc_info=error)
 
 
 class EventFlusher:
@@ -78,6 +146,7 @@ class EventFlusher:
         backoff_base: float = DEFAULT_BACKOFF_BASE,
         request_timeout: float = DEFAULT_REQUEST_TIMEOUT,
         transport: httpx.BaseTransport | None = None,
+        reporter: ErrorReporter | None = None,
     ) -> None:
         self._queue = queue
         self._url = events_batch_url(base_url)
@@ -86,6 +155,9 @@ class EventFlusher:
         self._flush_interval = flush_interval
         self._max_retries = max_retries
         self._backoff_base = backoff_base
+        self._transport = transport
+        self._request_timeout = request_timeout
+        self._log = _DeliveryLog(reporter)
         self._client = httpx.Client(transport=transport, timeout=request_timeout)
         self._wake = threading.Event()
         self._stop = threading.Event()
@@ -98,6 +170,11 @@ class EventFlusher:
     def disabled(self) -> bool:
         """True once a 401 permanently disabled delivery."""
         return self._disabled
+
+    @property
+    def rejected_count(self) -> int:
+        """Events dropped because they could not be serialized or were refused."""
+        return self._log.rejected_count
 
     def start(self) -> None:
         if self._stop.is_set():
@@ -119,7 +196,13 @@ class EventFlusher:
             self.start()
 
     def handle_fork(self) -> None:
-        """Re-arms locks/events in a forked child; the thread restarts lazily."""
+        """Gives a forked child its own locks, HTTP client and an empty queue.
+
+        The inherited client holds connections the parent still uses, so it is
+        abandoned without being closed. Events queued before the fork stay with
+        the parent, which delivers them; the child starts empty so they are not
+        sent twice. The thread restarts lazily on the next emit.
+        """
         stopped = self._stop.is_set()
         self._wake = threading.Event()
         self._stop = threading.Event()
@@ -128,6 +211,7 @@ class EventFlusher:
         self._flush_lock = threading.Lock()
         self._state_lock = threading.Lock()
         self._thread = None
+        self._client = httpx.Client(transport=self._transport, timeout=self._request_timeout)
         self._queue.handle_fork()
 
     def notify(self, queue_length: int) -> None:
@@ -167,8 +251,8 @@ class EventFlusher:
             try:
                 with self._flush_lock:
                     self._drain_locked(None)
-            except Exception:
-                logger.exception("Traffical event flush failed; flusher keeps running")
+            except Exception as error:
+                self._log.flush_failed(error)
 
     def _drain_locked(self, deadline: float | None) -> bool:
         while not self._disabled:
@@ -180,12 +264,10 @@ class EventFlusher:
         return True
 
     def _send_batch(self, batch: list[Event], deadline: float | None) -> bool:
-        try:
-            content = encode_batch(batch)
-        except Exception:
-            logger.exception(
-                "Traffical event batch could not be serialized; dropping %d events", len(batch)
-            )
+        content, unserializable = encode_batch_tolerant(batch)
+        if unserializable:
+            self._log.unserializable(unserializable)
+        if content is None:
             return True
         headers = batch_headers(self._api_key)
         for attempt in range(self._max_retries + 1):
@@ -207,29 +289,21 @@ class EventFlusher:
             if 200 <= status < 300:
                 return True
             if status == 401:
-                self._disable()
+                self._disable(len(batch) - unserializable)
                 return True
             if not _is_retryable(status):
-                logger.warning(
-                    "Traffical event batch rejected (HTTP %d); dropping %d events",
-                    status,
-                    len(batch),
-                )
+                self._log.rejected(status, len(batch) - unserializable)
                 return True
             logger.debug("Traffical event batch attempt %d got HTTP %d", attempt + 1, status)
         self._queue.requeue_front(batch)
-        logger.warning(
-            "Traffical event batch failed after %d attempts; %d events re-queued",
-            self._max_retries + 1,
-            len(batch),
-        )
+        self._log.requeued(self._max_retries + 1, len(batch))
         return False
 
-    def _disable(self) -> None:
+    def _disable(self, in_flight: int) -> None:
         if self._disabled:
             return
         self._disabled = True
-        self._queue.drain()
+        self._log.rejected_count += in_flight + len(self._queue.drain())
         logger.error(
             "Traffical API key rejected (HTTP 401); event delivery disabled for this client"
         )
@@ -250,6 +324,7 @@ class AsyncEventFlusher:
         backoff_base: float = DEFAULT_BACKOFF_BASE,
         request_timeout: float = DEFAULT_REQUEST_TIMEOUT,
         transport: httpx.AsyncBaseTransport | None = None,
+        reporter: ErrorReporter | None = None,
     ) -> None:
         self._queue = queue
         self._url = events_batch_url(base_url)
@@ -258,6 +333,7 @@ class AsyncEventFlusher:
         self._flush_interval = flush_interval
         self._max_retries = max_retries
         self._backoff_base = backoff_base
+        self._log = _DeliveryLog(reporter)
         self._client = httpx.AsyncClient(transport=transport, timeout=request_timeout)
         self._wake: asyncio.Event = asyncio.Event()
         self._flush_lock: asyncio.Lock = asyncio.Lock()
@@ -268,6 +344,10 @@ class AsyncEventFlusher:
     @property
     def disabled(self) -> bool:
         return self._disabled
+
+    @property
+    def rejected_count(self) -> int:
+        return self._log.rejected_count
 
     def start(self) -> None:
         if self._stopped:
@@ -309,8 +389,8 @@ class AsyncEventFlusher:
                 break
             try:
                 await self._drain_all()
-            except Exception:
-                logger.exception("Traffical event flush failed; flusher keeps running")
+            except Exception as error:
+                self._log.flush_failed(error)
 
     async def _drain_all(self) -> bool:
         async with self._flush_lock:
@@ -328,12 +408,10 @@ class AsyncEventFlusher:
             return True
 
     async def _send_batch(self, batch: list[Event]) -> bool:
-        try:
-            content = encode_batch(batch)
-        except Exception:
-            logger.exception(
-                "Traffical event batch could not be serialized; dropping %d events", len(batch)
-            )
+        content, unserializable = encode_batch_tolerant(batch)
+        if unserializable:
+            self._log.unserializable(unserializable)
+        if content is None:
             return True
         headers = batch_headers(self._api_key)
         for attempt in range(self._max_retries + 1):
@@ -350,29 +428,21 @@ class AsyncEventFlusher:
             if 200 <= status < 300:
                 return True
             if status == 401:
-                self._disable()
+                self._disable(len(batch) - unserializable)
                 return True
             if not _is_retryable(status):
-                logger.warning(
-                    "Traffical event batch rejected (HTTP %d); dropping %d events",
-                    status,
-                    len(batch),
-                )
+                self._log.rejected(status, len(batch) - unserializable)
                 return True
             logger.debug("Traffical event batch attempt %d got HTTP %d", attempt + 1, status)
         self._queue.requeue_front(batch)
-        logger.warning(
-            "Traffical event batch failed after %d attempts; %d events re-queued",
-            self._max_retries + 1,
-            len(batch),
-        )
+        self._log.requeued(self._max_retries + 1, len(batch))
         return False
 
-    def _disable(self) -> None:
+    def _disable(self, in_flight: int) -> None:
         if self._disabled:
             return
         self._disabled = True
-        self._queue.drain()
+        self._log.rejected_count += in_flight + len(self._queue.drain())
         logger.error(
             "Traffical API key rejected (HTTP 401); event delivery disabled for this client"
         )
