@@ -14,9 +14,11 @@ Notes:
 - The sync TrafficalClient is used here on purpose: get_params()/decide() are
   sub-millisecond local lookups in bundle mode, so they are safe to call from
   async handlers without blocking concerns.
-- Under gunicorn pre-fork workers the SDK re-arms its locks and restarts its
-  background threads in each child automatically (os.register_at_fork), so a
-  module-level client is fine too.
+- Under gunicorn pre-fork workers the SDK re-arms its locks, restarts its
+  background threads and opens its own connections in each child
+  (os.register_at_fork), so a module-level client is fine too.
+- wait_for_ready() returns False when no bundle could be loaded. The app still
+  starts and serves the defaults passed to decide(); /healthz shows the state.
 - This demo runs offline against a local bundle file; in production drop
   config_source/disable_cloud_events and use your real api_key.
 """
@@ -75,4 +77,18 @@ async def checkout(request: Request, user_id: str) -> dict[str, object]:
         "user_id": user_id,
         "decision_id": decision.decision_id,
         "params": decision.assignments,
+        "reason": decision.metadata.reason,
+    }
+
+
+@app.get("/healthz")
+async def healthz(request: Request) -> dict[str, object]:
+    client: TrafficalClient = request.app.state.traffical
+    diagnostics = client.get_diagnostics()
+    return {
+        "has_bundle": diagnostics.has_bundle,
+        "config_version": diagnostics.config_version,
+        "consecutive_config_fetch_failures": diagnostics.consecutive_config_fetch_failures,
+        "resolution_errors": diagnostics.resolution_errors,
+        "dropped_assignment_logs": diagnostics.dropped_assignment_logs,
     }

@@ -62,9 +62,14 @@ Spec changes go through the sdk-spec repository first.
 
 - Full type annotations; `mypy --strict` clean.
 - PEP 8 / snake_case public API; the surface mirrors the JS and PHP SDKs
-  (`get_params`, `decide`, `track_exposure`, `track`, `flush_events`, `close`, `wait_for_ready`).
+  (`get_params`, `decide`, `track_exposure`, `track`, `flush_events`, `close`, `wait_for_ready`,
+  `get_diagnostics`).
 - No comments that narrate the obvious.
 - Fail-open: public client methods must never raise into application code; defaults win on errors.
+- A contained error goes through `ErrorReporter` (`src/traffical/diagnostics.py`), which counts it and
+  rate limits the log line and the `on_error` callback. Do not call `logger.exception` on a request path.
+- Numbers read from a bundle, a response or the application's context go through
+  `src/traffical/engine/limits.py` before they reach arithmetic.
 
 ## Pull request process
 
