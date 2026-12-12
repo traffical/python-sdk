@@ -189,8 +189,17 @@ def parse_resolve_response(response: httpx.Response) -> Mapping[str, Any]:
 
 
 def bundle_cache(options: TrafficalClientOptions) -> BundleFileCache | None:
-    """The file cache for fetched bundles, when one is configured (bundle mode only)."""
-    if options.config_cache_path is None or options.evaluation_mode != "bundle":
+    """The file cache for fetched bundles, when one applies.
+
+    It applies in bundle mode with the built-in HTTP source. A custom
+    ``config_source`` decides for itself where bundles come from, so the
+    cache is neither read nor written then.
+    """
+    if (
+        options.config_cache_path is None
+        or options.evaluation_mode != "bundle"
+        or options.config_source is not None
+    ):
         return None
     return BundleFileCache(options.config_cache_path)
 
