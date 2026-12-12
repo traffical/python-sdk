@@ -91,8 +91,13 @@ class DecisionDeduplicator:
             return len(self._seen)
 
     def _evict_locked(self, now: float) -> None:
-        expired = [key for key, ts in self._seen.items() if now - ts >= self._ttl]
-        for key in expired:
-            del self._seen[key]
+        # A key is stamped and moved to the end together, so entries are in
+        # timestamp order: expired ones sit at the front and eviction stops at
+        # the first live entry.
+        while self._seen:
+            oldest = next(iter(self._seen))
+            if now - self._seen[oldest] < self._ttl:
+                break
+            del self._seen[oldest]
         while len(self._seen) > self._max_entries:
             self._seen.popitem(last=False)
