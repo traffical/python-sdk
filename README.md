@@ -16,6 +16,8 @@ clients.
 - **Local, in-process evaluation** — resolve a cached config bundle with no per-decision network call.
 - **Typed parameters with safe defaults** — bool / string / number / JSON, each with a caller-provided
   fallback; every public call is fail-open (your defaults always win on errors).
+- **Visible degradation** — every contained error is counted and reported at a bounded rate, and each
+  decision says why it carries the values it does. See [Error handling and diagnostics](#error-handling-and-diagnostics).
 - **Layered experimentation & targeting** — Google-style layered isolation, condition/attribute segmentation, and
   progressive (percentage) rollouts.
 - **Adaptive optimization** — contextual-bandit scoring evaluated client-side.
@@ -167,7 +169,70 @@ convention: the propensity is emitted as **`propensity`** (not `probability`),
 and the entry `id` as **`assignment_id`**. Off-policy training columns
 (`bucket`, `propensity`, `model_version`, `config_version`) are included, and
 any filtered context (`properties`) is spread to the top level as CUPED
-covariates.
+covariates. A context field never replaces one of the row's own columns, and a
+non-finite number (`NaN`, `Infinity`) is written as `None`, so the row always
+serializes to valid JSON.
+
+The logger runs inline on the thread that called `decide()` or
+`track_exposure()`. Keep it fast: hand the row to a queue or a batching client
+instead of making a network call per row. An exception raised by the logger is
+contained and counted in `get_diagnostics().dropped_assignment_logs`.
+
+## Error handling and diagnostics
+
+No public method raises into your code. When something fails, the SDK returns
+the defaults you passed and records what happened in three places.
+
+**The decision itself.** `decision.metadata.reason` is one of:
+
+| Reason | Meaning |
+|--------|---------|
+| `"resolved"` | A policy matched and supplied at least one value |
+| `"default"` | Resolution ran, no policy matched, parameter defaults apply |
+| `"no-bundle"` | No config bundle is available yet, your defaults apply |
+| `"error"` | Resolution failed and was contained, your defaults apply |
+
+**Counters.** `client.get_diagnostics()` returns a snapshot that is cheap
+enough for a health check or a metrics scrape:
+
+```python
+d = client.get_diagnostics()
+d.has_bundle                          # False: serving caller defaults
+d.config_version                      # version of the bundle in use
+d.consecutive_config_fetch_failures   # > 0: config refresh is failing, values may be stale
+d.resolution_errors                   # decide()/get_params() calls that fell back to defaults
+d.dropped_assignment_logs             # assignment_logger calls that raised
+d.rejected_bundles                    # bundles that failed validation and were discarded
+d.events_dropped, d.events_rejected   # queue overflow / refused or unserializable events
+d.event_delivery_disabled             # the API key was rejected for event delivery
+d.last_error                          # ErrorInfo(tag, name, message) of the latest contained error
+```
+
+**Reports.** Each contained error is logged as a warning on the `traffical`
+logger and passed to the optional `on_error(tag, error)` callback. Both are
+rate limited: a failure that repeats on every request produces one report per
+five minutes, with a count of the repeats in between. Use `on_error` to forward
+contained errors to your error tracker:
+
+```python
+options = TrafficalClientOptions(
+    ...,
+    on_error=lambda tag, error: sentry_sdk.capture_exception(error),
+)
+```
+
+### Config bundles
+
+A bundle is validated as a whole before it is used, whether it was fetched,
+read from a file or passed as `local_config`. A bundle that fails validation is
+discarded and the last good one stays in use. A failed fetch is retried with
+exponential backoff and never clears the bundle you already have.
+
+`wait_for_ready()` returns `True` once a bundle is available. Without a
+timeout it returns as soon as the first fetch attempt has finished, so it
+returns `False` instead of blocking when the config cannot be fetched. With a
+timeout it keeps waiting for a bundle until the timeout elapses. Either way the
+client keeps retrying in the background and serves your defaults meanwhile.
 
 ## Options reference
 
@@ -193,9 +258,10 @@ covariates.
 | `assignment_logger` | `None` | BYO warehouse logger, `(AssignmentLogEntry) -> None` |
 | `deduplicate_assignment_logger` | `True` | Dedup logger rows per unit/policy/allocation/type |
 | `disable_cloud_events` | `False` | Stop sending events to Traffical |
-| `local_config` | `None` | Bootstrap/offline `ConfigBundle` (or raw `dict`) |
+| `local_config` | `None` | Bootstrap/offline `ConfigBundle` (or raw `dict`); an invalid one is dropped and reported |
 | `config_source` | `None` | Custom bundle source (`FileConfigSource`, `InlineConfigSource`, `CallableConfigSource`, or your own) |
 | `transport`, `async_transport` | `None` | httpx transport seams (e.g. `MockTransport` in tests) |
+| `on_error` | `None` | `(tag, error) -> None`, called for contained errors at a bounded rate |
 
 ## Fork safety (gunicorn, celery, …)
 
@@ -205,19 +271,24 @@ automatically via `os.register_at_fork`:
 
 - locks in the event queue, flusher, dedup caches, and config poller are re-armed in the child,
 - dead background threads (event flusher, config poller) are dropped and restarted lazily on next use,
+- the child opens its own HTTP connections instead of sharing the parent's sockets,
+- events queued before the fork stay with the parent, so they are delivered once,
 - each child process flushes its own events; an atexit/`weakref.finalize` safety net stops flushers of
   clients that are garbage-collected without `close()`.
 
 What you should know:
 
-- Creating the client at module import (pre-fork) is fine and recommended — workers share nothing at runtime.
+- Creating the sync client at module import (pre-fork) is safe. Creating it once per worker, for example
+  in a FastAPI lifespan or a gunicorn `post_fork` hook, is just as good and keeps startup errors per worker.
 - Call `close()` (or `flush_events()`) in worker shutdown hooks if you need a hard delivery guarantee.
 - The asyncio client is bound to the event loop it was started on; create it per process/loop, not pre-fork.
+- If you pass your own `transport`, the SDK cannot reopen its connections after a fork. Create the client
+  after the fork in that case.
 
 ## Cross-language conformance
 
 The Python SDK shares the language-agnostic [Traffical SDK spec](https://github.com/traffical/sdk-spec)
-(0.7.0) with the JS/TS and PHP SDKs: the same SHA-256 v2 (UTF-8 byte) assignment hashing, the same layered
+(0.10.0) with the JS/TS, iOS and PHP SDKs: the same SHA-256 v2 (UTF-8 byte) assignment hashing, the same layered
 resolution engine, and the same contextual-bandit scoring. Every release is gated on the spec's
 deterministic conformance vectors — all resolution fixture suites (`basic`, `conditions`,
 `conditions_omitted`, `contextual`, `contextual_boundary`, `contextual_gamma_zero`,
@@ -231,6 +302,10 @@ The 0.7.0 drift-remediation vectors lock the cross-SDK behavior decisions this S
 omitted relational values never match (S5), the `safeGamma`/`effectiveFloor` softmax guards (S6), and
 `modelVersion = generatedAt ?? modelVersion` (S7). Emitted exposure/decision/track payloads are also
 validated against `events.schema.json` and the `events_conformance.json` vectors.
+
+The host-safety vectors (S11, `hostile_bundles.json`) run as part of the same suite. They feed the SDK
+malformed and out-of-range bundles, refresh hints and allocation counts and require that each one is
+either rejected whole or resolved without raising, with events that serialize to strict JSON.
 
 ## Examples
 
@@ -252,6 +327,9 @@ environment variable and defaulting to the sibling `../sdk-spec` directory:
 ```bash
 TRAFFICAL_SDK_SPEC_PATH=/path/to/sdk-spec uv run pytest tests/conformance
 ```
+
+Conformance tests skip when the checkout is missing. Set `TRAFFICAL_REQUIRE_SPEC_FIXTURES=1` to fail the
+run instead, as CI does.
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for the full workflow.
 
