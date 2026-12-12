@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.4.1](https://github.com/traffical/python-sdk/compare/v0.4.0...v0.4.1) (2026-12-12)
+
+
+### Bug Fixes
+
+* **config:** ignore config_cache_path with a custom config_source ([b629ff8](https://github.com/traffical/python-sdk/commit/b629ff8ed7ddc9d8911fcfca598f58e42fc83d63))
+* **events:** give an assignment row the same id every time it is produced ([a099dea](https://github.com/traffical/python-sdk/commit/a099dea99747acd5ae6d25aa02b2bdd9f3f7f8a2))
+* **sinks:** deliver full batches while items keep arriving ([b7564e7](https://github.com/traffical/python-sdk/commit/b7564e7b91c6359fccf368654bb4626f4b35077c))
+
+
+### Documentation
+
+* correct dedup sizing and describe sink batching, row ids and per-process dedup ([dcf4ef1](https://github.com/traffical/python-sdk/commit/dcf4ef1da7313ed1838d3f34de04d96cfd1ef868))
+
 ## [0.4.0](https://github.com/traffical/python-sdk/compare/v0.3.2...v0.4.0) (2026-12-12)
 
 
