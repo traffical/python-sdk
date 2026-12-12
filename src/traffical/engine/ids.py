@@ -6,7 +6,9 @@ Crockford base32 alphabet.
 """
 
 import base64
+import hashlib
 import os
+import re
 import time
 
 _CROCKFORD_ALPHABET = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
@@ -15,6 +17,7 @@ _TO_CROCKFORD = bytes.maketrans(_RFC4648_ALPHABET.encode(), _CROCKFORD_ALPHABET.
 _TIME_CHARS = 10
 _RANDOM_CHARS = 16
 _RANDOM_BYTES = 10
+_ULID = re.compile(r"[0-7][0-9A-HJKMNP-TV-Z]{25}")
 
 
 def _encode_base32(value: int, length: int) -> str:
@@ -52,3 +55,22 @@ def new_track_event_id() -> str:
 
 def new_assignment_id() -> str:
     return new_event_id("asn")
+
+
+def stable_assignment_id(decision_id: str, layer_id: str, policy_id: str, entry_type: str) -> str:
+    """An ``asn_`` id that is the same every time it is derived for the same row.
+
+    A row is identified by its decision, layer, policy and type. Deriving the
+    id lets a receiver recognize a row it has already seen, whichever way the
+    row reached it. The id keeps the ULID shape: the time part is the
+    decision's, the rest is a hash of the row's identity.
+    """
+    identity = "\x1f".join((decision_id, layer_id, policy_id, entry_type))
+    digest = hashlib.sha256(identity.encode("utf-8", "surrogatepass")).digest()
+    tail = base64.b32encode(digest[:_RANDOM_BYTES]).translate(_TO_CROCKFORD).decode("ascii")
+    body = decision_id.partition("_")[2]
+    if _ULID.fullmatch(body):
+        head = body[:_TIME_CHARS]
+    else:
+        head = _encode_base32(int.from_bytes(digest[10:16], "big"), _TIME_CHARS)
+    return f"asn_{head}{tail}"
