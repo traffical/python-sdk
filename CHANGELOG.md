@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.4.2](https://github.com/traffical/python-sdk/compare/v0.4.1...v0.4.2) (2027-01-01)
+
+
+### Bug Fixes
+
+* **events:** stop dropping control-group decisions as duplicates ([db91a87](https://github.com/traffical/python-sdk/commit/db91a87ba2b2734266a4ec88afb464b43c1fba2e))
+
 ## [0.4.1](https://github.com/traffical/python-sdk/compare/v0.4.0...v0.4.1) (2026-12-12)
 
 
