@@ -2,7 +2,7 @@
 
 Keys follow the JS dedup module (``packages/core/src/dedup``):
 decisions are keyed ``{unitKey}:{outcomeHash}``, exposures
-``{unitKey}:{policyId}:{variant}``.
+``{unitKey}:{policyId}:{allocation}``.
 """
 
 from __future__ import annotations
