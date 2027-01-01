@@ -165,7 +165,10 @@ client = TrafficalClient(
 ```
 
 The logger fires on every `decide()` (type `"decision"`) and `track_exposure()` (type `"exposure"`),
-independent of `track_decisions`, decision deduplication, and `disable_cloud_events`. Entries are
+independent of `track_decisions`, decision deduplication, and `disable_cloud_events`. A decision event
+records that the SDK resolved an allocation for a unit — the intent-to-treat (ITT) signal, whether or not
+the unit saw it; an exposure event records that the unit actually experienced its allocation — the
+treatment-on-the-treated (TOT) signal. Entries are
 deduplicated per `unit:policy:allocation:type` with a 1-hour TTL; set
 `deduplicate_assignment_logger=False` to receive every row. The dedup cache
 lives in the process. With several workers or pods the same unit can produce
