@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.4.3](https://github.com/traffical/python-sdk/compare/v0.4.2...v0.4.3) (2027-01-01)
+
+
+### Documentation
+
+* name the right key for deduplicating assignment rows across processes ([#12](https://github.com/traffical/python-sdk/issues/12)) ([cf174ca](https://github.com/traffical/python-sdk/commit/cf174cab2229d6c32db95f2cbd3e0d458d3916a6))
+
 ## [0.4.2](https://github.com/traffical/python-sdk/compare/v0.4.1...v0.4.2) (2027-01-01)
 
 
