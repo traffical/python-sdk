@@ -50,7 +50,7 @@ from traffical.events.assignments import AssignmentLogEmitter, AssignmentLogEntr
 from traffical.events.dedup import (
     DecisionDeduplicator,
     decision_dedup_key,
-    hash_assignments,
+    hash_decision,
 )
 from traffical.events.jsonsafe import json_safe
 from traffical.events.logger import AsyncEventPipeline
@@ -442,7 +442,7 @@ class AsyncTrafficalClient:
         unit_key = decision.metadata.unit_key_value
         if not unit_key:
             return
-        key = decision_dedup_key(unit_key, hash_assignments(decision.assignments))
+        key = decision_dedup_key(unit_key, hash_decision(decision))
         if not self._decision_dedup.check_and_mark(key):
             return
         event = build_decision_event(decision, self._options, requested_parameters, latency_ms)

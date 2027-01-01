@@ -1,18 +1,21 @@
 """Decision/exposure deduplication: size- and TTL-bounded LRU.
 
 Keys follow the JS dedup module (``packages/core/src/dedup``):
-decisions are keyed ``{unitKey}:{assignmentHash}``, exposures
+decisions are keyed ``{unitKey}:{outcomeHash}``, exposures
 ``{unitKey}:{policyId}:{variant}``.
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 import threading
 import time
 from collections import OrderedDict
 from collections.abc import Callable, Mapping
 from typing import Any
+
+from traffical.engine.types import Decision, DecisionMetadata
 
 DEFAULT_TTL_SECONDS = 3600.0
 DEFAULT_MAX_ENTRIES = 10_000
@@ -29,12 +32,74 @@ def _stable_str(value: Any) -> str:
 
 
 def hash_assignments(assignments: Mapping[str, Any]) -> str:
-    """Stable string hash of assignments: sorted ``key=value`` pairs joined by ``|``."""
+    """Stable string hash of assignments: sorted ``key=value`` pairs joined by ``|``.
+
+    This does not identify a decision, see :func:`hash_decision`.
+    """
     return "|".join(f"{key}={_stable_str(assignments[key])}" for key in sorted(assignments))
 
 
-def decision_dedup_key(unit_key: str, assignment_hash: str) -> str:
-    return f"{unit_key}:{assignment_hash}"
+def _describe(value: Any) -> str:
+    """Text that differs for different values. Never raises: the context can hold anything."""
+    try:
+        return json.dumps(value, separators=(",", ":"), default=str)
+    except Exception:
+        return type(value).__name__
+
+
+def _describe_context(metadata: DecisionMetadata, has_probability: bool) -> list[str]:
+    """What the policies that decide by context saw, apart from the probability itself."""
+    context = metadata.filtered_context or {}
+    fields = metadata.outcome_context_fields
+    if fields is None:
+        # A decision that was resolved by the server does not say which fields count.
+        fields = tuple(context) if has_probability else ()
+    return [f"{field}={_describe(context[field])}" for field in sorted(fields) if field in context]
+
+
+def hash_decision(decision: Decision) -> str:
+    """Stable hash of a decision's outcome: the values, and which policy and allocation
+    they came from.
+
+    The values alone are not enough. A control group usually has the values that
+    applied before the experiment, so its first decision would look like a repeat
+    and never be sent, while the other groups are counted.
+
+    For a policy that decides with a probability, the probability and the context
+    it logs are part of the outcome, because that is what it learns from. Layers
+    that were not requested are not: the decision is not about them.
+    """
+    layers = [
+        layer
+        for layer in decision.metadata.layers
+        if layer.policy_id and not layer.attribution_only
+    ]
+    allocations = sorted(
+        json.dumps(
+            [
+                layer.layer_id,
+                # Only set if the layer has a unit of its own.
+                layer.unit_key_value,
+                layer.policy_id,
+                layer.allocation_key if layer.allocation_key is not None else layer.allocation_name,
+                layer.probability,
+                layer.model_version,
+            ]
+        )
+        for layer in layers
+    )
+    has_probability = any(layer.probability is not None for layer in layers)
+    outcome = [
+        hash_assignments(decision.assignments),
+        allocations,
+        _describe_context(decision.metadata, has_probability),
+    ]
+    # A digest, so that an entry stays small with many layers or a large context.
+    return hashlib.sha256(json.dumps(outcome).encode()).hexdigest()
+
+
+def decision_dedup_key(unit_key: str, decision_hash: str) -> str:
+    return f"{unit_key}:{decision_hash}"
 
 
 def exposure_dedup_key(unit_key: str, policy_id: str, variant: str) -> str:

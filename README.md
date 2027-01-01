@@ -378,6 +378,10 @@ them:
 `batch_size` and `max_event_queue_size` only matter when the SDK delivers
 events to Traffical. Each dedup entry costs roughly 200 bytes.
 
+The decision cache holds one entry per unit and outcome. For a policy that
+decides with a probability, the probability and the context it logs are part of
+the outcome, so a contextual policy needs one entry per unit and context.
+
 ## Shutdown
 
 `close()` delivers queued events and stops the background threads. It returns
@@ -400,7 +404,7 @@ period your orchestrator gives a terminating process.
 | `events_timeout_seconds` | `10.0` | HTTP timeout for event delivery (seconds) |
 | `resolve_timeout_seconds` | `5.0` | HTTP timeout for server-mode resolve calls (seconds) |
 | `track_decisions` | `True` | Emit decision events on `decide()` |
-| `decision_dedup_ttl_seconds` | `3600.0` | Decision-event dedup window (seconds) |
+| `decision_dedup_ttl_seconds` | `3600.0` | Decision-event dedup window (seconds). Within it, a unit's decision is reported again only if the outcome changes: the values, the policy or the allocation |
 | `deduplicate_exposures` | `True` | Session-dedup exposures per unit/policy/allocation |
 | `exposure_session_ttl_seconds` | `1800.0` | Exposure session-dedup window (seconds; 30 min) |
 | `batch_size` | `10` | Auto-flush threshold; at most 1,000 events go into one request |
