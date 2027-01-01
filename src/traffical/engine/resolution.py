@@ -177,12 +177,21 @@ def _apply_overrides(
             assignments[key] = value
 
 
+def _outcome_context_fields(policy: Policy, has_probability: bool) -> tuple[str, ...]:
+    """See ``DecisionMetadata.outcome_context_fields``."""
+    entity_keys = policy.entity_config.entity_keys if policy.entity_config is not None else ()
+    if not has_probability or policy.context_logging is None:
+        return entity_keys
+    return entity_keys + policy.context_logging.allowed_fields
+
+
 @dataclass(frozen=True)
 class _ResolutionResult:
     assignments: dict[str, ParameterValue]
     unit_key_value: str
     layers: tuple[LayerMetadata, ...]
     matched_policies: tuple[Policy, ...]
+    outcome_context_fields: tuple[str, ...] = ()
 
 
 def _resolve_internal(
@@ -211,6 +220,7 @@ def _resolve_internal(
 
     layers: list[LayerMetadata] = []
     matched_policies: list[Policy] = []
+    outcome_context_fields: set[str] = set()
 
     for layer in bundle.layers:
         layer_params = params_by_layer.get(layer.id) or []
@@ -328,6 +338,11 @@ def _resolve_internal(
                         _apply_overrides(assignments, allocation_match.overrides)
                     break
 
+        if has_params and matched_policy is not None:
+            outcome_context_fields.update(
+                _outcome_context_fields(matched_policy, matched_probability is not None)
+            )
+
         layers.append(
             LayerMetadata(
                 layer_id=layer.id,
@@ -350,6 +365,7 @@ def _resolve_internal(
         unit_key_value=project_unit_key_value,
         layers=tuple(layers),
         matched_policies=tuple(matched_policies),
+        outcome_context_fields=tuple(sorted(outcome_context_fields)),
     )
 
 
@@ -416,6 +432,7 @@ def decide(
             config_version=bundle.version if bundle is not None else None,
             reason=decision_reason(bundle is not None, result.layers),
             unit_key_field=bundle.hashing.unit_key if bundle is not None else None,
+            outcome_context_fields=result.outcome_context_fields,
         ),
     )
 
