@@ -581,6 +581,13 @@ class DecisionMetadata:
     was contained; the values are the caller's defaults). ``unit_key_field``
     is the name of the context field ``unit_key_value`` was read from (the
     bundle's ``hashing.unitKey``), or None when it is not known.
+    ``outcome_context_fields`` names the fields of ``filtered_context`` that
+    make this a different decision even if the unit gets the same allocation
+    again: the fields logged by requested policies that decide with a
+    probability, and the entity keys of requested per-entity policies.
+    ``filtered_context`` itself also has the fields of policies in layers that
+    were not requested. Only used to deduplicate decision events, never sent;
+    None when the decision was not resolved by this SDK.
     """
 
     timestamp: str
@@ -590,6 +597,7 @@ class DecisionMetadata:
     config_version: str | None = None
     reason: DecisionReason | None = None
     unit_key_field: str | None = None
+    outcome_context_fields: tuple[str, ...] | None = None
 
 
 @dataclass(frozen=True)

@@ -11,6 +11,7 @@ from traffical.events.dedup import (
     decision_dedup_key,
     exposure_dedup_key,
     hash_assignments,
+    hash_decision,
 )
 from traffical.events.flusher import (
     EVENTS_BATCH_PATH,
@@ -43,4 +44,5 @@ __all__ = [
     "events_batch_url",
     "exposure_dedup_key",
     "hash_assignments",
+    "hash_decision",
 ]
